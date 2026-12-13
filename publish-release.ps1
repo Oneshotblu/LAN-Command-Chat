@@ -101,21 +101,13 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
     # token from the git credential store; kept in a variable, never printed
     $token = $null
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = 'git'
-        $psi.Arguments = 'credential fill'
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $psi.EnvironmentVariables['GCM_INTERACTIVE'] = 'never'
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
-        $proc.StandardInput.Close()
-        $credOut = $proc.StandardOutput.ReadToEnd()
-        $proc.WaitForExit()
-        foreach ($line in ($credOut -split "`n")) {
+        # via a temp file: .NET redirected stdin starts with a UTF-8 BOM, which git credential rejects
+        $credIn = [IO.Path]::GetTempFileName()
+        [IO.File]::WriteAllText($credIn, "protocol=https`nhost=github.com`n`n", (New-Object Text.ASCIIEncoding))
+        $env:GCM_INTERACTIVE = 'never'
+        $credOut = cmd /c "git credential fill < `"$credIn`"" 2>$null
+        Remove-Item $credIn -ErrorAction SilentlyContinue
+        foreach ($line in $credOut) {
             if ($line -match '^password=(.+)$') { $token = $Matches[1].Trim() }
         }
     } catch {
@@ -165,7 +157,7 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
             tag_name         = $tag
             target_commitish = 'main'
             name             = $title
-            body             = (Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8)
+            body             = [IO.File]::ReadAllText($notesPath, [Text.Encoding]::UTF8) # plain string: Get-Content adds PS properties that ConvertTo-Json would serialize.
             make_latest      = 'true'
         }
         $release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$repo/releases" `
