@@ -102,3 +102,23 @@ Full user documentation: **[USER-GUIDE.md](USER-GUIDE.md)** — install, discove
 ## License
 
 MIT – see [LICENSE](LICENSE).
+
+Satispay
+
+Send a voluntary donation to:
+
+@filippopanza
+
+Scan the QR code below:
+
+![Satispay donation QR code](assets/satispay-qr.png)
+
+PayPal
+
+Prefer PayPal? Scan the QR code below to make a voluntary contribution:
+
+![PayPal donation QR code](assets/paypal-qr.png)
+
+Thanks for your support!
+
+Developed independently by Oneshotblu. Made with passion, shared freely.
