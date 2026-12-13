@@ -1,0 +1,1593 @@
+//! Remote screen sharing with mouse and keyboard control.
+//!
+//! The *viewer* asks to see another PC's screen. The *host* (the PC being shared)
+//! either asks the person sitting there to allow it, or lets it in straight away if the
+//! viewer gives the host's **master password**. The session runs over the same
+//! end-to-end encrypted connection as the chat (see `transport::RemoteChannel`):
+//! the host sends JPEG screen images, the viewer sends mouse and keyboard events.
+//!
+//! Session messages (tag byte + JSON + optional data):
+//! host → viewer: `A` accepted, `X` denied, `F` changed screen pieces (+ JPEGs), `V` one H.264 picture
+//! (hardware video, only when the viewer said it can decode it), `P` one PyroWave picture (GPU wavelet
+//! video, same condition), `E` which encoder is in use (or JPEG), `C` control on/off, `W` a warning
+//! (why the picture or the input is stuck, or none), `B` bye
+//! viewer → host: `I` input, `K` picture received (`F`, `V` and `P`), `Q` quality, `S` which monitor,
+//! `J` "send JPEG pictures instead" (the H.264 video couldn't be decoded), `R` the same for PyroWave,
+//! `U` "use this codec" (auto, pyrowave, h264 or jpeg: the viewer's choice for this session), `B` bye
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::frames::{self, Rect};
+pub use crate::platform::Monitor;
+use crate::transport::RemoteChannel;
+use crate::video::max_parallel;
+
+/// What the viewer asks for (sent as the request text).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteRequest {
+    /// Mouse and keyboard control (false = view only).
+    pub control: bool,
+    /// The host's master password, to connect without asking.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// The 6-digit code from the host's authenticator app (two-step verification).
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Screen stream version the viewer understands (0 = before rev 6).
+    #[serde(default)]
+    pub v: u32,
+    /// Picture formats besides JPEG the viewer can show ("pyrowave", "h264"). Empty = JPEG only (older versions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codecs: Vec<String>,
+}
+
+impl RemoteRequest {
+    /// Can the viewer decode H.264 video?
+    pub fn wants_h264(&self) -> bool {
+        self.codecs.iter().any(|c| c == "h264")
+    }
+    /// Can the viewer decode PyroWave (GPU wavelet video)?
+    pub fn wants_pyrowave(&self) -> bool {
+        self.codecs.iter().any(|c| c == "pyrowave")
+    }
+    /// The picture formats this PC can show as a viewer (PyroWave only when a Vulkan device starts
+    /// here, H.264 only when a decoder starts here).
+    pub fn my_codecs() -> Vec<String> {
+        let mut v = Vec::new();
+        if crate::pyrowave::available() {
+            v.push("pyrowave".to_string());
+        }
+        if crate::video::can_decode() {
+            v.push("h264".to_string());
+        }
+        v
+    }
+    pub fn parse(text: &str) -> RemoteRequest {
+        serde_json::from_str(text).unwrap_or_default()
+    }
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap()
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// One input event from the viewer. Mouse positions are 0..1 over the whole shared screen.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum InputEvent {
+    Move { x: f32, y: f32 },
+    /// A mouse button; Ctrl/Shift held at the press (Ctrl+click, Shift+click).
+    Button {
+        button: MouseButton,
+        down: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        shift: bool,
+    },
+    Wheel { dy: f32, dx: f32 },
+    /// A key press (down + up) with modifiers, by Windows virtual-key code.
+    Key { vk: u16, ctrl: bool, shift: bool, alt: bool, win: bool },
+    /// Typed text.
+    Text { text: String },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Accepted {
+    control: bool,
+    screen_w: u32,
+    screen_h: u32,
+    /// The shared PC's monitors (the viewer can pick one, or all).
+    #[serde(default)]
+    monitors: Vec<Monitor>,
+    /// The monitor shown first (-1 = all).
+    #[serde(default)]
+    screen: i32,
+    /// The picture formats besides JPEG this host may send ("pyrowave", "h264"): what the viewer's
+    /// codec menu can offer. Absent = an older host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    codecs: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Screen {
+    index: i32,
+}
+
+/// Why remote control is stuck on the shared PC right now (None = all fine again).
+#[derive(Serialize, Deserialize)]
+struct Warning {
+    text: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reason {
+    reason: String,
+}
+
+/// One picture message: the screen size and the changed pieces (JPEG data follows, in order).
+#[derive(Serialize, Deserialize)]
+struct FrameHead {
+    seq: u64,
+    w: u32,
+    h: u32,
+    /// None = one whole JPEG (versions before rev 6).
+    #[serde(default)]
+    rects: Option<Vec<Patch>>,
+}
+
+/// One H.264 picture (Annex-B data follows; `key` = a whole picture the decoder can start from) or one
+/// PyroWave picture (always whole).
+#[derive(Serialize, Deserialize)]
+struct VideoHead {
+    seq: u64,
+    w: u32,
+    h: u32,
+    key: bool,
+}
+
+/// How the pictures are sent now: H.264 with this encoder, PyroWave, or JPEG (both false).
+#[derive(Serialize, Deserialize, Default)]
+struct CodecInfo {
+    h264: bool,
+    #[serde(default)]
+    pyrowave: bool,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hardware: bool,
+}
+
+/// The codec the viewer wants for this session (`CodecChoice::key`).
+#[derive(Serialize, Deserialize)]
+struct CodecPick {
+    codec: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct Patch {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    len: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Seq {
+    seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Control {
+    control: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Quality {
+    level: u8,
+}
+
+// ------------------------------------------------------------ master password
+
+const PW_ROUNDS: u32 = 100_000;
+
+fn stretch(salt: &[u8], password: &str) -> [u8; 32] {
+    let mut h: [u8; 32] = Sha256::new().chain_update(salt).chain_update(password.as_bytes()).finalize().into();
+    for _ in 0..PW_ROUNDS {
+        h = Sha256::new().chain_update(salt).chain_update(h).finalize().into();
+    }
+    h
+}
+
+/// Store a master password as `salt$hash` (salted, stretched SHA-256).
+pub fn hash_password(password: &str) -> String {
+    let salt = uuid::Uuid::new_v4();
+    format!("{}${}", crate::crypto::to_hex(salt.as_bytes()), crate::crypto::to_hex(&stretch(salt.as_bytes(), password)))
+}
+
+/// Check a password against a stored `salt$hash`.
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    let Some((salt, hash)) = stored.split_once('$') else { return false };
+    let (Some(salt), Some(hash)) = (crate::crypto::from_hex(salt), crate::crypto::from_hex(hash)) else { return false };
+    let got = stretch(&salt, password);
+    // Constant-time comparison.
+    hash.len() == 32 && got.iter().zip(hash.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+/// What the host does with a request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// No password given: the person at this PC decides.
+    Ask,
+    /// Password (and authenticator code, when two-step is on) are right. `totp_step` is the
+    /// authenticator step that was used: remember it, a code works only once.
+    Allow { totp_step: Option<u64> },
+    /// Refuse with `reason`. `wrong` is set when a wrong password or code should count against the device.
+    Refuse { reason: &'static str, wrong: Option<&'static str> },
+}
+
+/// Decide a request that may carry the master password: `locked` = this device is paused after
+/// too many wrong tries; `stored_hash` = the master password as stored (empty = none);
+/// `totp_b32` = the authenticator secret (empty = two-step off); `now` = unix seconds.
+pub fn admit(req: &RemoteRequest, locked: bool, stored_hash: &str, totp_b32: &str, now: u64, totp_last: Option<u64>) -> Admission {
+    let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) else { return Admission::Ask };
+    if locked {
+        return Admission::Refuse { reason: "Too many wrong passwords. Wait a few minutes and try again.", wrong: None };
+    }
+    if stored_hash.is_empty() {
+        return Admission::Refuse {
+            reason: "No master password is set on that computer. Connect without it and ask the person there to allow it.",
+            wrong: None,
+        };
+    }
+    if !verify_password(pw, stored_hash) {
+        return Admission::Refuse { reason: "Wrong master password.", wrong: Some("a wrong master password") };
+    }
+    let mut totp_step = None;
+    if let Some(secret) = crate::totp::base32_decode(totp_b32).filter(|s| !s.is_empty()) {
+        let code = req.code.as_deref().unwrap_or_default();
+        if code.trim().is_empty() {
+            return Admission::Refuse {
+                reason: "That computer uses two-step verification: also enter the 6-digit code from its authenticator app.",
+                wrong: None,
+            };
+        }
+        match crate::totp::verify(&secret, code, now, totp_last) {
+            Some(step) => totp_step = Some(step),
+            None => {
+                return Admission::Refuse {
+                    reason: "Wrong or expired authenticator code. Wait for the next code and try again.",
+                    wrong: Some("a wrong authenticator code"),
+                };
+            }
+        }
+    }
+    Admission::Allow { totp_step }
+}
+
+// ------------------------------------------------------------------- host
+
+/// Version of the screen stream: 2 = only the changed parts of the screen are sent (rev 6).
+pub const STREAM_VERSION: u32 = 2;
+
+/// Widest picture sent: every preset sends the monitor's own resolution (nothing is shrunk on the
+/// processor for each picture), except above 4K.
+pub const MAX_WIDTH: u32 = 3840;
+
+/// Quality presets: (largest width, highest frames per second, JPEG quality). They differ only in compression.
+pub fn quality_preset(level: u8) -> (u32, u32, u8) {
+    match level {
+        0 => (MAX_WIDTH, 60, 60), // fast
+        2 => (MAX_WIDTH, 60, 85), // sharp
+        _ => (MAX_WIDTH, 60, 72), // balanced
+    }
+}
+
+/// Video bit rate in kbit/s for a quality level.
+pub fn video_kbps(level: u8) -> u32 {
+    match level {
+        0 => 8_000,
+        2 => 25_000,
+        _ => 15_000,
+    }
+}
+
+/// Bytes one PyroWave picture may use for a picture of `w` x `h`. PyroWave fills its budget
+/// whatever is on the screen, so this sets both the quality and the network use: about 0.05 / 0.1 /
+/// 0.2 bytes per pixel (at 1920x1080: 104 / 207 / 415 KB; about 36 / 40 / 41 dB on a text screen).
+pub fn pyro_budget(level: u8, w: u32, h: u32) -> usize {
+    let per_pixel = match level {
+        0 => 0.05,
+        2 => 0.20,
+        _ => 0.10,
+    };
+    ((w as f64 * h as f64 * per_pixel) as usize).max(24_000)
+}
+
+/// How the pictures are sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Codec {
+    #[default]
+    Jpeg,
+    H264,
+    PyroWave,
+}
+
+/// The codec the viewer wants for a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodecChoice {
+    /// The host's preference: PyroWave when both PCs can, else H.264, else JPEG.
+    #[default]
+    Auto,
+    PyroWave,
+    H264,
+    Jpeg,
+}
+
+impl CodecChoice {
+    pub fn key(self) -> &'static str {
+        match self {
+            CodecChoice::Auto => "auto",
+            CodecChoice::PyroWave => "pyrowave",
+            CodecChoice::H264 => "h264",
+            CodecChoice::Jpeg => "jpeg",
+        }
+    }
+    /// Unknown words mean Auto (a newer viewer may know more codecs).
+    pub fn from_key(key: &str) -> CodecChoice {
+        match key {
+            "pyrowave" => CodecChoice::PyroWave,
+            "h264" => CodecChoice::H264,
+            "jpeg" => CodecChoice::Jpeg,
+            _ => CodecChoice::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            CodecChoice::Auto => "Auto",
+            CodecChoice::PyroWave => "PyroWave",
+            CodecChoice::H264 => "H.264",
+            CodecChoice::Jpeg => "JPEG",
+        }
+    }
+    fn from_u8(n: u8) -> CodecChoice {
+        [CodecChoice::Auto, CodecChoice::PyroWave, CodecChoice::H264, CodecChoice::Jpeg].get(n as usize).copied().unwrap_or_default()
+    }
+}
+
+/// What to send the pictures with: the viewer's choice when this host can do it, else the host's
+/// own preference (PyroWave, then H.264, then JPEG).
+pub fn choose_codec(choice: CodecChoice, pyrowave: bool, h264: bool) -> Codec {
+    match choice {
+        CodecChoice::Jpeg => Codec::Jpeg,
+        CodecChoice::PyroWave if pyrowave => Codec::PyroWave,
+        CodecChoice::H264 if h264 => Codec::H264,
+        _ if pyrowave => Codec::PyroWave,
+        _ if h264 => Codec::H264,
+        _ => Codec::Jpeg,
+    }
+}
+
+/// A short name for an H.264 encoder, for the toolbar: "NVENC", "Quick Sync", "AMF", else
+/// "hardware" or "software".
+pub fn short_encoder(name: &str, hardware: bool) -> String {
+    let n = name.to_lowercase();
+    let short = if n.contains("nvidia") {
+        "NVENC"
+    } else if n.contains("intel") || n.contains("quick sync") {
+        "Quick Sync"
+    } else if n.contains("amd") || n.contains("radeon") {
+        "AMF"
+    } else if hardware {
+        "hardware"
+    } else {
+        "software"
+    };
+    short.to_string()
+}
+
+/// The running H.264 encoder and what it was made for.
+struct VideoOut {
+    enc: crate::video::H264Encoder,
+    size: (u32, u32),
+    level: u8,
+}
+
+/// The running PyroWave encoder and what it was made for.
+struct PyroOut {
+    enc: crate::pyrowave::PyroEncoder,
+    size: (u32, u32),
+    level: u8,
+}
+
+/// The encoder in use (none = JPEG pictures) and what the viewer was last told.
+#[derive(Default)]
+struct Encoders {
+    pyro: Option<PyroOut>,
+    video: Option<VideoOut>,
+    told: Codec,
+    /// The next H.264 picture must be one the decoder can start from.
+    need_key: bool,
+}
+
+impl Encoders {
+    fn codec(&self) -> Codec {
+        if self.pyro.is_some() {
+            Codec::PyroWave
+        } else if self.video.is_some() {
+            Codec::H264
+        } else {
+            Codec::Jpeg
+        }
+    }
+
+    /// Make the encoder match what is wanted for pictures of `size` (even sides) and the quality
+    /// `level`: start one, switch codec, or fall back to JPEG when a codec doesn't start. Tells the
+    /// viewer when the codec changed. True = a new encoder or codec: a whole picture must follow.
+    fn update(&mut self, ctl: &HostControl, ch: &RemoteChannel, size: (u32, u32), fps: u32, level: u8) -> bool {
+        let usable = size.0 >= 16 && size.1 >= 16;
+        let mut started = false;
+        // Each failure switches that codec off, so this ends after at most three rounds.
+        loop {
+            let want = if usable {
+                choose_codec(ctl.choice(), ctl.pyrowave.load(Ordering::Relaxed), ctl.video.load(Ordering::Relaxed))
+            } else {
+                Codec::Jpeg
+            };
+            match want {
+                Codec::PyroWave => {
+                    if self.pyro.as_ref().is_some_and(|p| p.size == size && p.level == level) {
+                        break;
+                    }
+                    self.video = None;
+                    match crate::pyrowave::PyroEncoder::new(size.0, size.1, pyro_budget(level, size.0, size.1)) {
+                        Ok(enc) => {
+                            self.pyro = Some(PyroOut { enc, size, level });
+                            started = true;
+                            break;
+                        }
+                        Err(_) => {
+                            self.pyro = None;
+                            ctl.pyrowave.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Codec::H264 => {
+                    if self.video.as_ref().is_some_and(|v| v.size == size && v.level == level) {
+                        break;
+                    }
+                    self.pyro = None;
+                    match crate::video::H264Encoder::new(size.0, size.1, fps, video_kbps(level)) {
+                        Ok(enc) => {
+                            self.video = Some(VideoOut { enc, size, level });
+                            self.need_key = true;
+                            started = true;
+                            break;
+                        }
+                        Err(_) => {
+                            self.video = None;
+                            ctl.video.store(false, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Codec::Jpeg => {
+                    self.pyro = None;
+                    self.video = None;
+                    break;
+                }
+            }
+        }
+        let now = self.codec();
+        if started || now != self.told {
+            let info = match (&self.pyro, &self.video) {
+                (Some(p), _) => CodecInfo { pyrowave: true, name: p.enc.name().to_string(), hardware: true, ..Default::default() },
+                (_, Some(v)) => CodecInfo { h264: true, name: v.enc.name().to_string(), hardware: v.enc.is_hardware(), ..Default::default() },
+                _ => CodecInfo::default(),
+            };
+            let _ = ch.send_msg(b'E', &serde_json::to_vec(&info).unwrap(), &[]);
+            self.told = now;
+            started = true;
+        }
+        started
+    }
+
+    /// Encode one whole picture with the codec in use: (codec, key picture, data). None = JPEG.
+    fn encode(&mut self, bgra: &[u8]) -> Option<(Codec, bool, Result<Vec<u8>, String>)> {
+        if let Some(p) = self.pyro.as_mut() {
+            return Some((Codec::PyroWave, true, p.enc.encode(bgra)));
+        }
+        let v = self.video.as_mut()?;
+        let key = std::mem::take(&mut self.need_key);
+        Some((Codec::H264, key, v.enc.encode(bgra, key)))
+    }
+}
+
+/// Screen tiles compared between frames (pixels).
+const TILE: u32 = 64;
+/// Tall regions are cut into bands of this many rows, compressed side by side on all cores.
+const BAND: u32 = 128;
+/// Pictures sent but not yet acknowledged by the viewer, at most.
+const IN_FLIGHT: u64 = 2;
+/// Above this share of the screen changed, one full picture is sent instead of pieces.
+const FULL_ABOVE: f32 = 0.6;
+
+/// Live switches for a running host session.
+#[derive(Clone)]
+pub struct HostControl {
+    /// Accept mouse and keyboard from the viewer.
+    pub control: Arc<AtomicBool>,
+    /// End the session.
+    pub stop: Arc<AtomicBool>,
+    quality: Arc<AtomicU8>,
+    /// Monitor being shown (index in `monitors`, -1 = all of them).
+    screen: Arc<AtomicI32>,
+    /// The whole desktop (x, y, width, height) and its monitors, the main one first.
+    desktop: (i32, i32, i32, i32),
+    monitors: Arc<Vec<Monitor>>,
+    /// A window running as administrator is in front (Windows then drops the mouse and keyboard a
+    /// normal program sends); updated by [`run_host`] every 0.7 s.
+    pub admin_in_front: Arc<AtomicBool>,
+    /// Send the pictures as H.264 video. Set only when the viewer can decode it and the person
+    /// allows it; it goes back to false if the video fails or the viewer asks for JPEG.
+    pub video: Arc<AtomicBool>,
+    /// Send the pictures as PyroWave (GPU wavelet video): set only when the viewer can decode it and
+    /// the person allows it; it goes back to false if PyroWave fails or the viewer can't decode it.
+    pub pyrowave: Arc<AtomicBool>,
+    /// The viewer's choice of codec (a `CodecChoice` as a number).
+    prefer: Arc<AtomicU8>,
+}
+
+impl HostControl {
+    /// Without monitor information (everything is shared as one picture).
+    pub fn new(control: bool) -> HostControl {
+        Self::with_monitors(control, (0, 0, 0, 0), Vec::new())
+    }
+
+    /// With this PC's desktop and monitors: the main monitor is shown first.
+    pub fn with_monitors(control: bool, desktop: (i32, i32, i32, i32), monitors: Vec<Monitor>) -> HostControl {
+        let first = if monitors.len() > 1 { 0 } else { -1 };
+        HostControl {
+            control: Arc::new(AtomicBool::new(control)),
+            stop: Arc::new(AtomicBool::new(false)),
+            quality: Arc::new(AtomicU8::new(1)),
+            screen: Arc::new(AtomicI32::new(first)),
+            desktop,
+            monitors: Arc::new(monitors),
+            admin_in_front: Arc::new(AtomicBool::new(false)),
+            video: Arc::new(AtomicBool::new(false)),
+            pyrowave: Arc::new(AtomicBool::new(false)),
+            prefer: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    fn choice(&self) -> CodecChoice {
+        CodecChoice::from_u8(self.prefer.load(Ordering::Relaxed))
+    }
+
+    /// The picture formats besides JPEG this host may send now (told to the viewer).
+    fn offered(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if self.pyrowave.load(Ordering::Relaxed) {
+            v.push("pyrowave".to_string());
+        }
+        if self.video.load(Ordering::Relaxed) {
+            v.push("h264".to_string());
+        }
+        v
+    }
+
+    /// The area being shared, in desktop pixels (None = the whole desktop).
+    fn area(&self) -> Option<(i32, i32, i32, i32)> {
+        let i = self.screen.load(Ordering::Relaxed);
+        self.monitors.get(usize::try_from(i).ok()?).map(|m| (m.x, m.y, m.w, m.h))
+    }
+}
+
+/// A position on the shared monitor (0..1) as a position on the whole desktop (0..1), which is
+/// what Windows expects for absolute mouse moves.
+pub fn to_desktop(x: f32, y: f32, area: Option<(i32, i32, i32, i32)>, desktop: (i32, i32, i32, i32)) -> (f32, f32) {
+    let (Some((ax, ay, aw, ah)), (dx, dy, dw, dh)) = (area, desktop) else { return (x, y) };
+    if dw <= 0 || dh <= 0 {
+        return (x, y);
+    }
+    let px = ax as f32 + x * aw as f32;
+    let py = ay as f32 + y * ah as f32;
+    (((px - dx as f32) / dw as f32).clamp(0.0, 1.0), ((py - dy as f32) / dh as f32).clamp(0.0, 1.0))
+}
+
+/// Tell the viewer it was let in (with the monitors it can choose from).
+pub fn accept(ch: &RemoteChannel, control: bool, ctl: &HostControl) -> io::Result<()> {
+    let a = Accepted {
+        control,
+        screen_w: ctl.desktop.2.max(0) as u32,
+        screen_h: ctl.desktop.3.max(0) as u32,
+        monitors: ctl.monitors.to_vec(),
+        screen: ctl.screen.load(Ordering::Relaxed),
+        codecs: ctl.offered(),
+    };
+    ch.send_msg(b'A', &serde_json::to_vec(&a).unwrap(), &[])
+}
+
+/// Tell the viewer no (and close).
+pub fn deny(ch: &RemoteChannel, reason: &str) {
+    let _ = ch.send_msg(b'X', &serde_json::to_vec(&Reason { reason: reason.into() }).unwrap(), &[]);
+    std::thread::sleep(Duration::from_millis(150));
+    ch.close();
+}
+
+/// Tell the viewer whether mouse and keyboard are allowed now.
+pub fn send_control(ch: &RemoteChannel, control: bool) {
+    let _ = ch.send_msg(b'C', &serde_json::to_vec(&Control { control }).unwrap(), &[]);
+}
+
+/// Compress the given regions of a BGRA frame (in parallel when there's enough work).
+/// Returns the piece list and all JPEG data one after another.
+pub fn encode_regions(frame: &[u8], width: u32, rects: &[Rect], q: u8, sharp: bool) -> Option<(Vec<Patch>, Vec<u8>)> {
+    let mut items = Vec::new();
+    for r in rects {
+        let mut y = r.y;
+        while y < r.y + r.h {
+            let h = BAND.min(r.y + r.h - y);
+            items.push(Rect { x: r.x, y, w: r.w, h });
+            y += h;
+        }
+    }
+    let encode = |r: &Rect| frames::encode_jpeg_bgra(&frames::crop_bgra(frame, width, *r), r.w, r.h, q, sharp).ok();
+    let area: u64 = items.iter().map(|r| r.w as u64 * r.h as u64).sum();
+    let n = max_parallel();
+    let jpegs: Vec<Option<Vec<u8>>> = if n == 1 || items.len() == 1 || area < 150_000 {
+        items.iter().map(encode).collect()
+    } else {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; items.len()];
+        let per = items.len().div_ceil(n);
+        std::thread::scope(|s| {
+            for (slots, part) in out.chunks_mut(per).zip(items.chunks(per)) {
+                let encode = &encode;
+                s.spawn(move || {
+                    for (slot, r) in slots.iter_mut().zip(part) {
+                        *slot = encode(r);
+                    }
+                });
+            }
+        });
+        out
+    };
+    let mut patches = Vec::with_capacity(items.len());
+    let mut data = Vec::new();
+    for (r, j) in items.iter().zip(jpegs) {
+        let j = j?;
+        patches.push(Patch { x: r.x, y: r.y, w: r.w, h: r.h, len: j.len() as u32 });
+        data.extend_from_slice(&j);
+    }
+    Some((patches, data))
+}
+
+/// Run the host side until the viewer leaves or `ctl.stop` is set.
+///
+/// `capture(area, max_width, buffer)` fills `buffer` with that part of the desktop (None = all)
+/// as BGRA, at most `max_width` wide, and returns its size and whether it changed (`Some(false)`
+/// = certainly not, so nothing is compared or sent; `None` = can't tell); `inject` applies the
+/// viewer's input (only while control is on). Only the parts of the screen that changed since the last picture are
+/// compressed and sent; an unchanged screen costs almost nothing. Returns why it ended.
+pub fn run_host(
+    ch: RemoteChannel,
+    ctl: HostControl,
+    mut capture: impl FnMut(Option<(i32, i32, i32, i32)>, u32, &mut Vec<u8>) -> Option<(u32, u32, Option<bool>)>,
+    inject: Arc<dyn Fn(&InputEvent) + Send + Sync>,
+) -> String {
+    let last_ack = Arc::new(AtomicU64::new(0));
+    let ended = Arc::new(AtomicBool::new(false));
+    let reason = Arc::new(std::sync::Mutex::new(String::from("The session ended.")));
+    // The viewer answers every picture and keep-alive (at least every 2 s): 12 s of silence = gone.
+    ch.set_read_timeout(Some(Duration::from_secs(12)));
+    // Reader: input, acknowledgements, quality, goodbye.
+    {
+        let (ch, ctl, last_ack, ended, reason) = (ch.clone(), ctl.clone(), last_ack.clone(), ended.clone(), reason.clone());
+        std::thread::spawn(move || {
+            while !ended.load(Ordering::Relaxed) {
+                match ch.recv_msg() {
+                    Ok((b'I', json, _)) => {
+                        if ctl.control.load(Ordering::Relaxed)
+                            && let Ok(mut ev) = serde_json::from_slice::<InputEvent>(&json)
+                        {
+                            if let InputEvent::Move { x, y } = &mut ev {
+                                (*x, *y) = to_desktop(*x, *y, ctl.area(), ctl.desktop);
+                            }
+                            inject(&ev);
+                        }
+                    }
+                    Ok((b'S', json, _)) => {
+                        if let Ok(sc) = serde_json::from_slice::<Screen>(&json) {
+                            let ok = sc.index == -1 || usize::try_from(sc.index).is_ok_and(|i| i < ctl.monitors.len());
+                            if ok {
+                                ctl.screen.store(sc.index, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Ok((b'K', json, _)) => {
+                        if let Ok(s) = serde_json::from_slice::<Seq>(&json) {
+                            last_ack.fetch_max(s.seq, Ordering::Relaxed);
+                        }
+                    }
+                    Ok((b'Q', json, _)) => {
+                        if let Ok(q) = serde_json::from_slice::<Quality>(&json) {
+                            ctl.quality.store(q.level.min(2), Ordering::Relaxed);
+                        }
+                    }
+                    Ok((b'J', _, _)) => ctl.video.store(false, Ordering::Relaxed),
+                    Ok((b'R', _, _)) => ctl.pyrowave.store(false, Ordering::Relaxed),
+                    Ok((b'U', json, _)) => {
+                        if let Ok(p) = serde_json::from_slice::<CodecPick>(&json) {
+                            ctl.prefer.store(CodecChoice::from_key(&p.codec) as u8, Ordering::Relaxed);
+                        }
+                    }
+                    Ok((b'B', _, _)) => {
+                        *reason.lock().unwrap() = "The other computer ended the session.".into();
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        *reason.lock().unwrap() = "The connection was lost.".into();
+                        break;
+                    }
+                }
+            }
+            ended.store(true, Ordering::Relaxed);
+        });
+    }
+    // Sender: the changed parts of the screen.
+    let mut seq = 0u64;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    let mut prev_size = (0u32, 0u32);
+    let mut last_sent = Instant::now();
+    let mut last_change = Instant::now();
+    let mut last_control = ctl.control.load(Ordering::Relaxed);
+    let mut warning: Option<String> = None;
+    let mut warning_checked = Instant::now() - Duration::from_secs(5);
+    let mut enc = Encoders::default();
+    while !ended.load(Ordering::Relaxed) && !ctl.stop.load(Ordering::Relaxed) {
+        // Tell the viewer when Windows blocks remote control (UAC prompt, lock screen,
+        // administrator window in front) and when it's fine again.
+        if warning_checked.elapsed() > Duration::from_millis(700) {
+            warning_checked = Instant::now();
+            ctl.admin_in_front.store(crate::platform::admin_window_in_front(), Ordering::Relaxed);
+            let now = crate::platform::remote_blocker();
+            if now != warning {
+                warning = now;
+                let _ = ch.send_msg(b'W', &serde_json::to_vec(&Warning { text: warning.clone() }).unwrap(), &[]);
+            }
+        }
+        let t0 = Instant::now();
+        let level = ctl.quality.load(Ordering::Relaxed);
+        let (max_w, fps, q) = quality_preset(level);
+        let control = ctl.control.load(Ordering::Relaxed);
+        if control != last_control {
+            send_control(&ch, control);
+            last_control = control;
+        }
+        // Don't run ahead of the viewer: at most two pictures on the way. While the viewer unpacks
+        // one, the next is already being taken and sent (smoother), but no queue builds up.
+        let wait_start = Instant::now();
+        while seq >= last_ack.load(Ordering::Relaxed) + IN_FLIGHT
+            && wait_start.elapsed() < Duration::from_secs(3)
+            && !ended.load(Ordering::Relaxed)
+            && !ctl.stop.load(Ordering::Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut precise = false;
+        if let Some((w, h, hint)) = capture(ctl.area(), max_w, &mut cur)
+            && cur.len() >= (w as usize) * (h as usize) * 4
+        {
+            precise = hint.is_some();
+            let full = Rect { x: 0, y: 0, w, h };
+            let mut rects = if (w, h) != prev_size || prev.len() != cur.len() {
+                vec![full]
+            } else if hint == Some(false) {
+                Vec::new() // the graphics card says nothing changed: no comparing, no sending
+            } else {
+                let (cols, rows, changed) = frames::changed_tiles(&prev, &cur, w, h, TILE);
+                frames::merge_tiles(cols, rows, &changed, TILE, w, h)
+            };
+            // Video: (re)start the encoder for this size and quality, switch codec when the viewer
+            // chose one, or go back to JPEG (then one whole picture follows).
+            let (vw, vh) = (w & !1, h & !1);
+            if enc.update(&ctl, &ch, (vw, vh), fps, level) {
+                rects = vec![full];
+            }
+            let mut frac = frames::area_fraction(&rects, w, h);
+            if frac > FULL_ABOVE {
+                rects = vec![full];
+            }
+            if !rects.is_empty() || last_sent.elapsed() > Duration::from_secs(2) {
+                // A changed screen goes out as one video picture.
+                let mut sent_video = false;
+                if !rects.is_empty() && enc.codec() != Codec::Jpeg {
+                    let picture = if (vw, vh) == (w, h) {
+                        enc.encode(&cur)
+                    } else {
+                        enc.encode(&frames::crop_bgra(&cur, w, Rect { x: 0, y: 0, w: vw, h: vh }))
+                    };
+                    match picture {
+                        Some((codec, key, Ok(data))) => {
+                            sent_video = true;
+                            if !data.is_empty() {
+                                seq += 1;
+                                let head = VideoHead { seq, w: vw, h: vh, key };
+                                let tag = if codec == Codec::PyroWave { b'P' } else { b'V' };
+                                if ch.send_msg(tag, &serde_json::to_vec(&head).unwrap(), &data).is_err() {
+                                    *reason.lock().unwrap() = "The connection was lost.".into();
+                                    break;
+                                }
+                                last_sent = Instant::now();
+                                last_change = Instant::now();
+                            }
+                        }
+                        Some((codec, _, Err(_))) => {
+                            // That codec is out for the rest of the session: the next one, or JPEG, takes over.
+                            let flag = if codec == Codec::PyroWave { &ctl.pyrowave } else { &ctl.video };
+                            flag.store(false, Ordering::Relaxed);
+                            enc.update(&ctl, &ch, (vw, vh), fps, level);
+                            rects = vec![full];
+                            frac = 1.0;
+                        }
+                        None => {}
+                    }
+                    if sent_video {
+                        std::mem::swap(&mut prev, &mut cur);
+                        prev_size = (w, h);
+                    }
+                }
+                if !sent_video {
+                    // Small changes (typing, a menu) get extra sharpness: they're cheap anyway.
+                    let (q, sharp) = if frac < 0.05 {
+                        (q.max(88), true)
+                    } else if frac < 0.25 {
+                        ((q + 8).min(90), level == 2)
+                    } else {
+                        (q, level == 2)
+                    };
+                    let Some((patches, data)) = encode_regions(&cur, w, &rects, q, sharp) else {
+                        *reason.lock().unwrap() = "The screen picture couldn't be compressed.".into();
+                        break;
+                    };
+                    seq += 1;
+                    let head = FrameHead { seq, w, h, rects: Some(patches) };
+                    if ch.send_msg(b'F', &serde_json::to_vec(&head).unwrap(), &data).is_err() {
+                        *reason.lock().unwrap() = "The connection was lost.".into();
+                        break;
+                    }
+                    last_sent = Instant::now();
+                    if !rects.is_empty() {
+                        last_change = Instant::now();
+                    }
+                    std::mem::swap(&mut prev, &mut cur);
+                    prev_size = (w, h);
+                }
+            }
+        }
+        // No picture at all (e.g. the lock screen or a UAC prompt is showing): still say "I'm here".
+        if last_sent.elapsed() > Duration::from_secs(2) && prev_size != (0, 0) {
+            seq += 1;
+            let head = FrameHead { seq, w: prev_size.0, h: prev_size.1, rects: Some(Vec::new()) };
+            if ch.send_msg(b'F', &serde_json::to_vec(&head).unwrap(), &[]).is_err() {
+                *reason.lock().unwrap() = "The connection was lost.".into();
+                break;
+            }
+            last_sent = Instant::now();
+        }
+        // Full speed while things move. A calm screen is checked ~12 times a second when looking
+        // costs a full copy (GDI); with the graphics card's change reports looking is almost free.
+        let period = if !precise && last_change.elapsed() > Duration::from_secs(1) {
+            Duration::from_millis(80)
+        } else {
+            Duration::from_millis(1000 / fps as u64)
+        };
+        let work = t0.elapsed();
+        let rest = period.saturating_sub(work).max(work);
+        std::thread::sleep(rest);
+    }
+    let stopped = ctl.stop.load(Ordering::Relaxed);
+    if stopped {
+        let _ = ch.send_msg(b'B', &serde_json::to_vec(&Reason { reason: "The shared computer stopped the session.".into() }).unwrap(), &[]);
+    }
+    ended.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(100));
+    ch.close();
+    if stopped {
+        // (The viewer hanging up right after doesn't change why it ended.)
+        return "You stopped sharing your screen.".into();
+    }
+    reason.lock().unwrap().clone()
+}
+
+// ----------------------------------------------------------------- viewer
+
+/// The other computer's screen as the viewer sees it, kept up to date by [`run_viewer`].
+/// The window copies only the `dirty` regions to the graphics card.
+#[derive(Default)]
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA pixels (alpha always 255).
+    pub rgba: Vec<u8>,
+    /// Regions changed since the window last took them.
+    pub dirty: Vec<Rect>,
+    /// The size changed (or it's the first picture): take everything.
+    pub resized: bool,
+    /// The whole picture already turned into texture pixels here, so the window only uploads it.
+    /// One picture waits at most; a newer one is written over it (only the latest is kept).
+    pub image: Option<egui::ColorImage>,
+    /// Pictures received so far.
+    pub frames: u64,
+    /// "H.264 · <encoder> (hardware)" or "PyroWave" while the host sends video; empty = JPEG pictures.
+    pub codec: String,
+    /// How pictures arrive now.
+    pub kind: Codec,
+    /// The short label for the toolbar: "PyroWave", "H.264 · NVENC" or "JPEG" (empty before the first news).
+    pub chip: String,
+    /// The picture formats besides JPEG the host may send ("pyrowave", "h264"); empty for an older host.
+    pub host_codecs: Vec<String>,
+}
+
+impl Canvas {
+    /// The host sends JPEG pictures.
+    fn use_jpeg(&mut self) {
+        self.kind = Codec::Jpeg;
+        self.chip = "JPEG".into();
+        self.codec.clear();
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        if (w, h) != (self.width, self.height) || self.rgba.len() != (w as usize) * (h as usize) * 4 {
+            self.width = w;
+            self.height = h;
+            self.rgba = vec![255; (w as usize) * (h as usize) * 4];
+            self.resized = true;
+            self.dirty.clear();
+        }
+    }
+
+    /// Take a whole new RGBA picture (video): everything is dirty.
+    fn set_picture(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+        if rgba.len() != (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let same = (w, h) == (self.width, self.height);
+        (self.width, self.height, self.rgba) = (w, h, rgba);
+        if !same {
+            self.dirty.clear();
+        }
+        // A whole new picture: take everything, whichever way it arrives.
+        self.resized = true;
+        self.frames += 1;
+        self.prepare_whole();
+    }
+
+    /// Turn the whole picture into texture pixels here in the session thread, so the window thread
+    /// only uploads it. A picture still waiting for a slow window is written over, never queued.
+    fn prepare_whole(&mut self) {
+        if !(self.resized || self.dirty.len() > 48) {
+            return;
+        }
+        let size = [self.width as usize, self.height as usize];
+        if size[0] * size[1] * 4 != self.rgba.len() {
+            return;
+        }
+        let img = self.image.get_or_insert_with(|| egui::ColorImage {
+            size,
+            source_size: egui::vec2(size[0] as f32, size[1] as f32),
+            pixels: Vec::with_capacity(size[0] * size[1]),
+        });
+        img.size = size;
+        img.source_size = egui::vec2(size[0] as f32, size[1] as f32);
+        img.pixels.clear();
+        img.pixels.extend(self.rgba.chunks_exact(4).map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3])));
+    }
+
+    /// Copy an RGB picture into the canvas at (x, y).
+    fn paste_rgb(&mut self, x: u32, y: u32, w: u32, h: u32, rgb: &[u8]) {
+        if x + w > self.width || y + h > self.height || rgb.len() < (w as usize) * (h as usize) * 3 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        for row in 0..h as usize {
+            let src = &rgb[row * w as usize * 3..(row + 1) * w as usize * 3];
+            let start = (y as usize + row) * stride + x as usize * 4;
+            let dst = &mut self.rgba[start..start + w as usize * 4];
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            }
+        }
+        if !self.resized {
+            self.dirty.push(Rect { x, y, w, h });
+        }
+    }
+}
+
+fn decode_rgb(jpeg: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.into_rgb8();
+    Some((img.width(), img.height(), img.into_raw()))
+}
+
+/// Unpack one picture message into the canvas (pieces decoded in parallel when large).
+fn apply_frame(canvas: &std::sync::Mutex<Canvas>, head: &FrameHead, data: &[u8]) {
+    match &head.rects {
+        // Older versions send one whole JPEG.
+        None => {
+            if let Some((w, h, rgb)) = decode_rgb(data) {
+                let mut c = canvas.lock().unwrap();
+                c.resize(w, h);
+                c.paste_rgb(0, 0, w, h, &rgb);
+                c.frames += 1;
+                c.prepare_whole();
+            }
+        }
+        // Only "I'm here": nothing to draw (and the size may be the video's, 1 pixel smaller).
+        Some(patches) if patches.is_empty() => {}
+        Some(patches) => {
+            let mut parts = Vec::with_capacity(patches.len());
+            let mut at = 0usize;
+            for p in patches {
+                let end = at + p.len as usize;
+                if end > data.len() {
+                    return;
+                }
+                parts.push((p, &data[at..end]));
+                at = end;
+            }
+            let area: u64 = patches.iter().map(|p| p.w as u64 * p.h as u64).sum();
+            let n = max_parallel();
+            let decoded: Vec<Option<(u32, u32, Vec<u8>)>> = if n == 1 || parts.len() == 1 || area < 150_000 {
+                parts.iter().map(|(_, d)| decode_rgb(d)).collect()
+            } else {
+                let mut out: Vec<Option<(u32, u32, Vec<u8>)>> = vec![None; parts.len()];
+                let per = parts.len().div_ceil(n);
+                std::thread::scope(|s| {
+                    for (slots, chunk) in out.chunks_mut(per).zip(parts.chunks(per)) {
+                        s.spawn(move || {
+                            for (slot, (_, d)) in slots.iter_mut().zip(chunk) {
+                                *slot = decode_rgb(d);
+                            }
+                        });
+                    }
+                });
+                out
+            };
+            let mut c = canvas.lock().unwrap();
+            c.resize(head.w, head.h);
+            for ((p, _), d) in parts.iter().zip(decoded) {
+                if let Some((w, h, rgb)) = d
+                    && (w, h) == (p.w, p.h)
+                {
+                    c.paste_rgb(p.x, p.y, w, h, &rgb);
+                }
+            }
+            if !patches.is_empty() {
+                c.frames += 1;
+                c.prepare_whole();
+            }
+        }
+    }
+}
+
+/// Decode one video picture, starting a new decoder when the size changed (the host then starts
+/// a new stream too). Ok(None) = no picture out yet.
+fn decode_video(
+    decoder: &mut Option<(crate::video::H264Decoder, (u32, u32))>,
+    head: &VideoHead,
+    data: &[u8],
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    if decoder.as_ref().is_none_or(|(_, size)| *size != (head.w, head.h)) {
+        *decoder = Some((crate::video::H264Decoder::new()?, (head.w, head.h)));
+    }
+    let (dec, _) = decoder.as_mut().ok_or("no decoder")?;
+    dec.decode(data)
+}
+
+/// Decode one PyroWave picture, starting a new decoder when the size changed (the host then starts
+/// a new encoder too). The sizes are checked by the decoder (a host can't make us allocate gigabytes).
+fn decode_pyro(decoder: &mut Option<(crate::pyrowave::PyroDecoder, (u32, u32))>, head: &VideoHead, data: &[u8]) -> Result<Vec<u8>, String> {
+    if decoder.as_ref().is_none_or(|(_, size)| *size != (head.w, head.h)) {
+        *decoder = Some((crate::pyrowave::PyroDecoder::new(head.w, head.h)?, (head.w, head.h)));
+    }
+    let (dec, _) = decoder.as_mut().ok_or("no decoder")?;
+    dec.decode(data)
+}
+
+/// What the viewer hears from the host.
+#[derive(Debug)]
+pub enum ViewerEvent {
+    Accepted { control: bool, screen_w: u32, screen_h: u32, monitors: Vec<Monitor>, screen: i32 },
+    Denied(String),
+    /// The canvas was updated.
+    Frame { seq: u64 },
+    Control(bool),
+    /// Why the picture or the input is stuck on the shared PC (None = fine again).
+    Warning(Option<String>),
+    Ended(String),
+}
+
+/// Viewer side: read from the host until the session ends, keeping `canvas` up to date and
+/// handing events to `on_event`. Pictures are acknowledged once applied (that paces the host).
+pub fn run_viewer(ch: RemoteChannel, canvas: Arc<std::sync::Mutex<Canvas>>, mut on_event: impl FnMut(ViewerEvent)) {
+    ch.set_read_timeout(Some(Duration::from_secs(90))); // the person may take a while to answer
+    let mut live = false;
+    // H.264: the decoder (and the size it was started for); None after a failure = JPEG.
+    let mut decoder: Option<(crate::video::H264Decoder, (u32, u32))> = None;
+    let mut video_failed = false;
+    // PyroWave: the same, and the same after a failure.
+    let mut pyro_decoder: Option<(crate::pyrowave::PyroDecoder, (u32, u32))> = None;
+    let mut pyro_failed = false;
+    loop {
+        match ch.recv_msg() {
+            Ok((b'A', json, _)) => {
+                if let Ok(a) = serde_json::from_slice::<Accepted>(&json) {
+                    live = true;
+                    canvas.lock().unwrap().host_codecs.clone_from(&a.codecs);
+                    // Pictures or keep-alives come at least every 2 s.
+                    ch.set_read_timeout(Some(Duration::from_secs(12)));
+                    on_event(ViewerEvent::Accepted {
+                        control: a.control,
+                        screen_w: a.screen_w,
+                        screen_h: a.screen_h,
+                        monitors: a.monitors,
+                        screen: a.screen,
+                    });
+                }
+            }
+            Ok((b'X', json, _)) => {
+                let r = serde_json::from_slice::<Reason>(&json).map(|r| r.reason).unwrap_or_else(|_| "Not allowed.".into());
+                on_event(ViewerEvent::Denied(r));
+                break;
+            }
+            Ok((b'F', json, data)) => {
+                if let Ok(h) = serde_json::from_slice::<FrameHead>(&json) {
+                    apply_frame(&canvas, &h, &data);
+                    let _ = ch.send_msg(b'K', &serde_json::to_vec(&Seq { seq: h.seq }).unwrap(), &[]);
+                    on_event(ViewerEvent::Frame { seq: h.seq });
+                }
+            }
+            Ok((b'V', json, data)) => {
+                if let Ok(h) = serde_json::from_slice::<VideoHead>(&json) {
+                    if !video_failed {
+                        match decode_video(&mut decoder, &h, &data) {
+                            Ok(Some((w, hh, rgba))) => canvas.lock().unwrap().set_picture(w, hh, rgba),
+                            Ok(None) => {}
+                            Err(_) => {
+                                // Ask for JPEG pictures; the host sends a whole one next.
+                                video_failed = true;
+                                decoder = None;
+                                canvas.lock().unwrap().use_jpeg();
+                                let _ = ch.send_msg(b'J', b"{}", &[]);
+                            }
+                        }
+                    }
+                    let _ = ch.send_msg(b'K', &serde_json::to_vec(&Seq { seq: h.seq }).unwrap(), &[]);
+                    on_event(ViewerEvent::Frame { seq: h.seq });
+                }
+            }
+            Ok((b'P', json, data)) => {
+                if let Ok(h) = serde_json::from_slice::<VideoHead>(&json) {
+                    if !pyro_failed {
+                        match decode_pyro(&mut pyro_decoder, &h, &data) {
+                            Ok(rgba) => canvas.lock().unwrap().set_picture(h.w, h.h, rgba),
+                            Err(_) => {
+                                // Ask for another codec; the host sends a whole picture next.
+                                pyro_failed = true;
+                                pyro_decoder = None;
+                                canvas.lock().unwrap().use_jpeg();
+                                let _ = ch.send_msg(b'R', b"{}", &[]);
+                            }
+                        }
+                    }
+                    let _ = ch.send_msg(b'K', &serde_json::to_vec(&Seq { seq: h.seq }).unwrap(), &[]);
+                    on_event(ViewerEvent::Frame { seq: h.seq });
+                }
+            }
+            Ok((b'E', json, _)) => {
+                if let Ok(c) = serde_json::from_slice::<CodecInfo>(&json) {
+                    let mut cv = canvas.lock().unwrap();
+                    if c.pyrowave && !pyro_failed {
+                        (cv.kind, cv.chip, cv.codec) = (Codec::PyroWave, "PyroWave".into(), "PyroWave (GPU wavelet video)".into());
+                    } else if c.h264 && !video_failed {
+                        cv.kind = Codec::H264;
+                        cv.chip = format!("H.264 · {}", short_encoder(&c.name, c.hardware));
+                        cv.codec = format!("H.264 · {} ({})", c.name, if c.hardware { "hardware" } else { "software" });
+                    } else {
+                        cv.use_jpeg();
+                    }
+                }
+            }
+            Ok((b'W', json, _)) => {
+                if let Ok(w) = serde_json::from_slice::<Warning>(&json) {
+                    on_event(ViewerEvent::Warning(w.text));
+                }
+            }
+            Ok((b'C', json, _)) => {
+                if let Ok(c) = serde_json::from_slice::<Control>(&json) {
+                    on_event(ViewerEvent::Control(c.control));
+                }
+            }
+            Ok((b'B', json, _)) => {
+                let r = serde_json::from_slice::<Reason>(&json).map(|r| r.reason).unwrap_or_else(|_| "The session ended.".into());
+                on_event(ViewerEvent::Ended(r));
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let why = if !live && matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+                    "Nobody answered the request on the other computer.".to_string()
+                } else {
+                    "The connection was lost.".to_string()
+                };
+                on_event(ViewerEvent::Ended(why));
+                break;
+            }
+        }
+    }
+    ch.close();
+}
+
+/// Viewer: send one input event.
+pub fn send_input(ch: &RemoteChannel, ev: &InputEvent) -> io::Result<()> {
+    ch.send_msg(b'I', &serde_json::to_vec(ev).unwrap(), &[])
+}
+
+/// Viewer: show another monitor of the shared PC (-1 = all of them).
+pub fn send_screen(ch: &RemoteChannel, index: i32) -> io::Result<()> {
+    ch.send_msg(b'S', &serde_json::to_vec(&Screen { index }).unwrap(), &[])
+}
+
+/// Viewer: ask for another quality (0 fast, 1 balanced, 2 sharp).
+pub fn send_quality(ch: &RemoteChannel, level: u8) -> io::Result<()> {
+    ch.send_msg(b'Q', &serde_json::to_vec(&Quality { level }).unwrap(), &[])
+}
+
+/// Viewer: choose the codec for this session (the host follows when it can).
+pub fn send_codec_choice(ch: &RemoteChannel, choice: CodecChoice) -> io::Result<()> {
+    ch.send_msg(b'U', &serde_json::to_vec(&CodecPick { codec: choice.key().into() }).unwrap(), &[])
+}
+
+/// Viewer: leave the session.
+pub fn send_bye(ch: &RemoteChannel) {
+    let _ = ch.send_msg(b'B', &serde_json::to_vec(&Reason { reason: "The viewer left.".into() }).unwrap(), &[]);
+    std::thread::sleep(Duration::from_millis(100));
+    ch.close();
+}
+
+// -------------------------------------------------------- input injection
+
+/// One low-level keystroke to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stroke {
+    Key { vk: u16, down: bool, extended: bool },
+    Unicode { unit: u16, down: bool },
+}
+
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_LWIN: u16 = 0x5B;
+
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C)
+}
+
+/// A key press with modifiers: modifiers down, key down, key up, modifiers up.
+pub fn plan_key(vk: u16, ctrl: bool, shift: bool, alt: bool, win: bool) -> Vec<Stroke> {
+    let mods: Vec<u16> = [(ctrl, VK_CONTROL), (shift, VK_SHIFT), (alt, VK_MENU), (win, VK_LWIN)]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, k)| k)
+        .collect();
+    let mut v = Vec::new();
+    for &m in &mods {
+        v.push(Stroke::Key { vk: m, down: true, extended: is_extended(m) });
+    }
+    v.push(Stroke::Key { vk, down: true, extended: is_extended(vk) });
+    v.push(Stroke::Key { vk, down: false, extended: is_extended(vk) });
+    for &m in mods.iter().rev() {
+        v.push(Stroke::Key { vk: m, down: false, extended: is_extended(m) });
+    }
+    v
+}
+
+/// Typed text as Unicode keystrokes (works with any keyboard layout).
+pub fn plan_text(text: &str) -> Vec<Stroke> {
+    let mut v = Vec::new();
+    for unit in text.encode_utf16() {
+        if unit == b'\n' as u16 || unit == b'\r' as u16 {
+            v.push(Stroke::Key { vk: 0x0D, down: true, extended: false });
+            v.push(Stroke::Key { vk: 0x0D, down: false, extended: false });
+            continue;
+        }
+        v.push(Stroke::Unicode { unit, down: true });
+        v.push(Stroke::Unicode { unit, down: false });
+    }
+    v
+}
+
+/// Apply one input event to this PC (Windows). Does nothing elsewhere.
+pub fn inject(ev: &InputEvent) {
+    #[cfg(windows)]
+    win::inject(ev);
+    #[cfg(not(windows))]
+    let _ = ev;
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+    fn send(inputs: &[INPUT]) {
+        if inputs.is_empty() {
+            return;
+        }
+        unsafe {
+            SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn mouse(dx: i32, dy: i32, data: i32, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data as _, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        }
+    }
+
+    fn key(s: Stroke) -> INPUT {
+        let (vk, scan, flags) = match s {
+            Stroke::Key { vk, down, extended } => {
+                (vk, 0u16, (if down { 0 } else { KEYEVENTF_KEYUP }) | (if extended { KEYEVENTF_EXTENDEDKEY } else { 0 }))
+            }
+            Stroke::Unicode { unit, down } => (0, unit, KEYEVENTF_UNICODE | if down { 0 } else { KEYEVENTF_KEYUP }),
+        };
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        }
+    }
+
+    pub fn inject(ev: &InputEvent) {
+        match ev {
+            InputEvent::Move { x, y } => {
+                let dx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
+                let dy = (y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+                send(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
+            }
+            InputEvent::Button { button, down, ctrl, shift } => {
+                let f = match (button, down) {
+                    (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                    (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                    (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                    (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                    (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                    (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                };
+                // Modifiers are held only around the press, so none can stay stuck down.
+                let mods: Vec<u16> = [(*ctrl && *down, super::VK_CONTROL), (*shift && *down, super::VK_SHIFT)]
+                    .into_iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, k)| k)
+                    .collect();
+                let mut v: Vec<INPUT> =
+                    mods.iter().map(|&k| key(Stroke::Key { vk: k, down: true, extended: false })).collect();
+                v.push(mouse(0, 0, 0, f));
+                v.extend(mods.iter().rev().map(|&k| key(Stroke::Key { vk: k, down: false, extended: false })));
+                send(&v);
+            }
+            InputEvent::Wheel { dy, dx } => {
+                let mut v = Vec::new();
+                if dy.abs() > 0.01 {
+                    v.push(mouse(0, 0, (dy * 120.0).round() as i32, MOUSEEVENTF_WHEEL));
+                }
+                if dx.abs() > 0.01 {
+                    v.push(mouse(0, 0, (dx * 120.0).round() as i32, MOUSEEVENTF_HWHEEL));
+                }
+                send(&v);
+            }
+            InputEvent::Key { vk, ctrl, shift, alt, win } => {
+                let v: Vec<INPUT> = plan_key(*vk, *ctrl, *shift, *alt, *win).into_iter().map(key).collect();
+                send(&v);
+            }
+            InputEvent::Text { text } => {
+                let v: Vec<INPUT> = plan_text(text).into_iter().map(key).collect();
+                send(&v);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_password() {
+        let stored = hash_password("correct horse");
+        assert!(verify_password("correct horse", &stored));
+        assert!(!verify_password("Correct horse", &stored));
+        assert!(!verify_password("", &stored));
+        assert!(!verify_password("x", "garbage"));
+        assert_ne!(hash_password("same"), hash_password("same"), "salted");
+    }
+
+    #[test]
+    fn the_whole_picture_is_prepared_for_the_window_and_nothing_queues() {
+        let mut c = Canvas::default();
+        c.resize(4, 2);
+        c.paste_rgb(0, 0, 4, 2, &[10; 4 * 2 * 3]);
+        assert!(c.image.is_none(), "few small changes stay pieces: the window copies only those");
+        c.dirty = vec![Rect { x: 0, y: 0, w: 1, h: 1 }; 49];
+        c.prepare_whole();
+        let img = c.image.as_ref().unwrap();
+        assert_eq!((img.size, img.pixels.len()), ([4, 2], 8));
+        assert_eq!(img.pixels[7], egui::Color32::from_rgb(10, 10, 10));
+        // A picture changing again while the first still waits is written over it, not queued.
+        c.paste_rgb(0, 0, 4, 2, &[20; 4 * 2 * 3]);
+        c.dirty = vec![Rect { x: 0, y: 0, w: 1, h: 1 }; 49];
+        let buffer = c.image.as_ref().unwrap().pixels.as_ptr();
+        c.prepare_whole();
+        let img = c.image.as_ref().unwrap();
+        assert_eq!(img.pixels.as_ptr(), buffer, "the buffer is reused");
+        assert_eq!(img.pixels[7], egui::Color32::from_rgb(20, 20, 20));
+        // Video: every picture is a whole one.
+        c.set_picture(4, 2, [30, 30, 30, 255].repeat(8));
+        assert_eq!(c.image.as_ref().unwrap().pixels[0], egui::Color32::from_rgb(30, 30, 30));
+    }
+
+    #[test]
+    fn shortcuts_press_modifiers_around_the_key() {
+        let v = plan_key(0x43, true, false, false, false); // Ctrl+C
+        assert_eq!(
+            v,
+            vec![
+                Stroke::Key { vk: VK_CONTROL, down: true, extended: false },
+                Stroke::Key { vk: 0x43, down: true, extended: false },
+                Stroke::Key { vk: 0x43, down: false, extended: false },
+                Stroke::Key { vk: VK_CONTROL, down: false, extended: false },
+            ]
+        );
+        assert!(matches!(plan_key(0x25, false, false, false, false)[0], Stroke::Key { extended: true, .. }), "arrows are extended keys");
+        let t = plan_text("è\n");
+        assert_eq!(t.len(), 4);
+        assert_eq!(t[0], Stroke::Unicode { unit: 'è' as u16, down: true });
+        assert_eq!(t[2], Stroke::Key { vk: 0x0D, down: true, extended: false });
+    }
+
+    #[test]
+    fn monitor_positions_map_to_the_desktop() {
+        // Two monitors side by side: 1920x1080 at 0,0 and 2560x1440 at 1920,-200.
+        let desktop = (0, -200, 4480, 1440);
+        let (x, y) = to_desktop(0.5, 0.5, Some((1920, -200, 2560, 1440)), desktop);
+        assert!((x - (1920.0 + 1280.0) / 4480.0).abs() < 1e-5 && (y - 0.5).abs() < 1e-5);
+        let (x, y) = to_desktop(0.0, 1.0, Some((0, 0, 1920, 1080)), desktop);
+        assert!(x.abs() < 1e-6 && (y - (1080.0 + 200.0) / 1440.0).abs() < 1e-5);
+        assert_eq!(to_desktop(0.3, 0.7, None, desktop), (0.3, 0.7));
+    }
+
+    #[test]
+    fn master_password_and_two_step_code() {
+        let secret = crate::totp::new_secret();
+        let b32 = crate::totp::base32_encode(&secret);
+        let hash = hash_password("correct horse");
+        let now = 1_700_000_000u64;
+        let code = crate::totp::totp_at(&secret, now);
+        // What a viewer sends, as the host reads it (also an old v1.0.x one without `codecs`).
+        let sent = |pw: Option<&str>, code: Option<&str>| {
+            let r = RemoteRequest { control: true, password: pw.map(Into::into), code: code.map(Into::into), v: STREAM_VERSION, codecs: vec!["h264".into()] };
+            RemoteRequest::parse(&r.encode())
+        };
+        let old = |pw: &str, code: &str| {
+            RemoteRequest::parse(&format!(r#"{{"control":true,"password":"{pw}","code":"{code}","v":2}}"#))
+        };
+        let refused = |a: Admission| matches!(a, Admission::Refuse { .. });
+        // Password + current code: in. The code works only once.
+        let ok = admit(&sent(Some("correct horse"), Some(&code)), false, &hash, &b32, now, None);
+        assert!(matches!(ok, Admission::Allow { totp_step: Some(s) } if s == now / 30), "{ok:?}");
+        assert!(refused(admit(&sent(Some("correct horse"), Some(&code)), false, &hash, &b32, now, Some(now / 30))), "replay");
+        // The code as typed with a space, and from an old viewer.
+        let spaced = format!("{} {}", &code[..3], &code[3..]);
+        assert!(matches!(admit(&sent(Some("correct horse"), Some(&spaced)), false, &hash, &b32, now, None), Admission::Allow { .. }));
+        assert!(matches!(admit(&old("correct horse", &code), false, &hash, &b32, now, None), Admission::Allow { .. }));
+        // The code of the previous 30 s is still fine (clocks differ a little).
+        let before = crate::totp::totp_at(&secret, now - 30);
+        assert!(matches!(admit(&sent(Some("correct horse"), Some(&before)), false, &hash, &b32, now, None), Admission::Allow { .. }));
+        // Wrong code, no code, wrong password, no password stored, locked.
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        assert!(matches!(admit(&sent(Some("correct horse"), Some(wrong)), false, &hash, &b32, now, None), Admission::Refuse { wrong: Some(_), .. }));
+        assert!(matches!(admit(&sent(Some("correct horse"), None), false, &hash, &b32, now, None), Admission::Refuse { wrong: None, .. }));
+        assert!(matches!(admit(&sent(Some("nope"), Some(&code)), false, &hash, &b32, now, None), Admission::Refuse { wrong: Some(_), .. }));
+        assert!(refused(admit(&sent(Some("correct horse"), Some(&code)), false, "", &b32, now, None)));
+        assert!(refused(admit(&sent(Some("correct horse"), Some(&code)), true, &hash, &b32, now, None)));
+        // Two-step off: the password alone is enough (and a stray code is ignored). No password: ask the person.
+        assert!(matches!(admit(&sent(Some("correct horse"), None), false, &hash, "", now, None), Admission::Allow { totp_step: None }));
+        assert!(matches!(admit(&sent(Some("correct horse"), Some(&code)), false, &hash, "", now, None), Admission::Allow { totp_step: None }));
+        assert_eq!(admit(&sent(None, None), false, &hash, &b32, now, None), Admission::Ask);
+        assert_eq!(admit(&sent(Some(""), None), false, &hash, &b32, now, None), Admission::Ask);
+    }
+
+    #[test]
+    fn presets_differ_only_in_compression() {
+        let p: Vec<_> = (0..3).map(quality_preset).collect();
+        assert!(p.iter().all(|&(w, fps, _)| w == MAX_WIDTH && fps == 60), "same size and speed: {p:?}");
+        assert!(p[0].2 < p[1].2 && p[1].2 < p[2].2, "JPEG quality grows");
+        assert!(video_kbps(0) < video_kbps(1) && video_kbps(1) < video_kbps(2), "video bit rate grows");
+        let b: Vec<_> = (0..3).map(|l| pyro_budget(l, 1920, 1080)).collect();
+        assert!(b[0] < b[1] && b[1] < b[2], "PyroWave bytes per picture grow: {b:?}");
+        assert!((100_000..110_000).contains(&b[0]) && (200_000..215_000).contains(&b[1]) && (400_000..430_000).contains(&b[2]), "{b:?}");
+        assert!(pyro_budget(0, 320, 200) >= 24_000, "small screens still get a usable budget");
+    }
+
+    #[test]
+    fn the_codec_follows_the_viewer_when_the_host_can() {
+        use CodecChoice::*;
+        // Auto: the host's preference, PyroWave > H.264 > JPEG.
+        assert_eq!(choose_codec(Auto, true, true), Codec::PyroWave);
+        assert_eq!(choose_codec(Auto, false, true), Codec::H264);
+        assert_eq!(choose_codec(Auto, false, false), Codec::Jpeg);
+        // A choice the host can do is followed, one it can't falls back to Auto.
+        assert_eq!(choose_codec(H264, true, true), Codec::H264);
+        assert_eq!(choose_codec(PyroWave, true, true), Codec::PyroWave);
+        assert_eq!(choose_codec(PyroWave, false, true), Codec::H264);
+        assert_eq!(choose_codec(H264, true, false), Codec::PyroWave);
+        assert_eq!(choose_codec(Jpeg, true, true), Codec::Jpeg);
+        for c in [Auto, PyroWave, H264, Jpeg] {
+            assert_eq!(CodecChoice::from_key(c.key()), c);
+            assert_eq!(CodecChoice::from_u8(c as u8), c);
+        }
+        assert_eq!(CodecChoice::from_key("av1"), Auto, "unknown = Auto");
+        assert_eq!(CodecChoice::from_u8(200), Auto);
+    }
+
+    #[test]
+    fn encoder_names_are_shortened_for_the_toolbar() {
+        assert_eq!(short_encoder("NVIDIA H.264 Encoder MFT", true), "NVENC");
+        assert_eq!(short_encoder("Intel® Quick Sync Video H.264 Encoder MFT", true), "Quick Sync");
+        assert_eq!(short_encoder("AMDh264Encoder", true), "AMF");
+        assert_eq!(short_encoder("Some GPU Encoder", true), "hardware");
+        assert_eq!(short_encoder("H264 Encoder MFT", false), "software");
+    }
+
+    #[test]
+    fn older_messages_without_the_new_fields_still_parse() {
+        // `E` from a host before PyroWave, `A` without the codec list.
+        let e: CodecInfo = serde_json::from_str(r#"{"h264":true,"name":"X","hardware":true}"#).unwrap();
+        assert!(e.h264 && !e.pyrowave);
+        let a: Accepted = serde_json::from_str(r#"{"control":true,"screen_w":1,"screen_h":2}"#).unwrap();
+        assert!(a.codecs.is_empty());
+        // A host with no extra formats sends exactly what it sent before.
+        let json = serde_json::to_string(&Accepted { control: true, screen_w: 1, screen_h: 2, monitors: Vec::new(), screen: -1, codecs: Vec::new() }).unwrap();
+        assert!(!json.contains("codecs"), "{json}");
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let r = RemoteRequest { control: true, password: Some("pw".into()), code: Some("123456".into()), v: STREAM_VERSION, codecs: vec!["h264".into()] };
+        assert_eq!(RemoteRequest::parse(&r.encode()), r);
+        assert_eq!(RemoteRequest::parse("nonsense"), RemoteRequest::default());
+        let ev = InputEvent::Key { vk: 0x41, ctrl: true, shift: false, alt: false, win: false };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<InputEvent>(&json).unwrap(), ev);
+    }
+}

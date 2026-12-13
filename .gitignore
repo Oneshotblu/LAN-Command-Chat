@@ -1,0 +1,24 @@
+/target
+/android/target
+/dist
+/shots
+/setup/target
+/third_party/pyrowave
+/third_party/pyrowave-build
+/third_party/bin
+
+# Secrets: signing keys and local env files
+*.keystore
+*.jks
+.env
+.env.*
+!.env.example
+
+# Local logs and work notes
+*.log
+TASK*.md
+# Other signing material
+*.pfx
+*.p12
+*.pem
+*.key

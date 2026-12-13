@@ -1,0 +1,5 @@
+# Link the C runtime into the Windows programs (the app and its setup), so they start on every PC,
+# also those without the "Microsoft Visual C++ Redistributable" (otherwise Windows refuses to start
+# them: "VCRUNTIME140.dll was not found").
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

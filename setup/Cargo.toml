@@ -1,0 +1,31 @@
+[package]
+name = "lancc_setup"
+version = "1.3.3"
+edition = "2024"
+description = "Setup program for LAN Command Chat (per-user, no administrator rights)"
+build = "build.rs"
+
+# A project of its own (built by build-release.ps1 after the program, which it carries inside).
+[workspace]
+
+[[bin]]
+name = "lancc_setup"
+path = "src/main.rs"
+
+[dependencies]
+# Direct3D 12 / Vulkan (wgpu) first, OpenGL (glow) when the PC's graphics can't do those.
+eframe = { version = "0.37.0", features = ["glow"] }
+egui = "0.37.0"
+miniz_oxide = "0.8"
+
+[build-dependencies]
+miniz_oxide = "0.8"
+winresource = "0.1.34"
+
+# Same as the program's, so the shared libraries are compiled once.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"

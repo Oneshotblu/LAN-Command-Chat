@@ -91,6 +91,7 @@ LAN-Command-Chat/
 ├─ examples/               benchmarks and helper binaries
 ├─ third_party/            third-party code (PyroWave video codec)
 ├─ docs/                   screenshot used in this README
+├─ assets/                 donation QR codes shown in this README
 ├─ tests/                  integration tests (all on 127.0.0.1)
 └─ src/                    core library (lancc), Windows platform code and egui UI
 ```
@@ -102,6 +103,7 @@ Full user documentation: **[USER-GUIDE.md](USER-GUIDE.md)** — install, discove
 ## License
 
 MIT – see [LICENSE](LICENSE).
+
 
 Satispay
 
