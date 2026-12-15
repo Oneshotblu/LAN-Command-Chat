@@ -36,6 +36,10 @@ enum Outgoing {
     Codec(CodecChoice),
     /// Sound from the other PC on or off.
     Audio(bool),
+    /// "Single app": the list of windows again; share this window (0 = back to the list); make it this big.
+    AppList,
+    AppPick(u64),
+    AppSize(u32, u32),
     Bye,
 }
 
@@ -43,6 +47,8 @@ enum Outgoing {
 pub(super) struct AskRemote {
     peer_id: String,
     control: bool,
+    /// "Single app": one program of that PC in a window of its own (always with mouse and keyboard).
+    app: bool,
     use_password: bool,
     password: String,
     /// 6-digit code from the other PC's authenticator app (two-step verification).
@@ -67,6 +73,58 @@ enum Phase {
     Waiting,
     Live,
     Ended(String),
+}
+
+/// One window of the other PC in the "Single app" list: what it says, and its icon (picture and window icon).
+#[derive(Clone)]
+struct AppEntry {
+    item: remote::AppItem,
+    tex: Option<TextureHandle>,
+    icon: Option<Arc<egui::IconData>>,
+}
+
+/// "Single app" in a viewing session: the list to choose from, and the app being shown.
+#[derive(Default)]
+struct AppView {
+    list: Vec<AppEntry>,
+    /// The list has arrived at least once.
+    got_list: bool,
+    search: String,
+    /// The app shown (None = the list is).
+    chosen: Option<AppEntry>,
+    /// The app to open again when the new list arrives after a dropped connection.
+    again: Option<AppEntry>,
+    /// A picture of the chosen app has arrived (not one of an app shown before).
+    fresh: bool,
+    /// The window still has to take the size of the app's first picture.
+    size_pending: bool,
+    /// While the window changes size by itself: the inner size it should come to, and until when to wait for it.
+    settling: Option<(egui::Vec2, Instant)>,
+    /// The size (pixels) the other PC's window has, as far as is known, and when it was last asked to change.
+    sent: egui::Vec2,
+    sent_at: Option<Instant>,
+}
+
+/// A window of the list with its PNG icon turned into pictures.
+fn app_entry(ctx: &egui::Context, (item, png): (remote::AppItem, Option<Vec<u8>>)) -> AppEntry {
+    let img = png
+        .and_then(|p| image::load_from_memory_with_format(&p, image::ImageFormat::Png).ok())
+        .map(|i| i.into_rgba8())
+        .filter(|i| i.width() <= 64 && i.height() <= 64);
+    let tex = img.as_ref().map(|i| {
+        let size = [i.width() as usize, i.height() as usize];
+        ctx.load_texture(format!("app-icon-{}", item.hwnd), egui::ColorImage::from_rgba_unmultiplied(size, i.as_raw()), egui::TextureOptions::LINEAR)
+    });
+    let icon = img.map(|i| Arc::new(egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }));
+    AppEntry { item, tex, icon }
+}
+
+/// After a dropped connection: which window of the new list is the app that was open (the same window, else
+/// the same program with the same title).
+fn find_again(list: &[AppEntry], prev: &remote::AppItem) -> Option<usize> {
+    list.iter()
+        .position(|e| e.item.hwnd == prev.hwnd && e.item.pid == prev.pid)
+        .or_else(|| list.iter().position(|e| e.item.exe == prev.exe && e.item.title == prev.title))
 }
 
 /// This device watching another one.
@@ -140,6 +198,8 @@ pub(super) struct ViewSession {
     area: egui::Vec2,
     /// Height of the "Type…" panel when it was last shown.
     type_h: f32,
+    /// "Single app": the list of the other PC's apps and the one shown (None = the whole screen).
+    app: Option<AppView>,
 }
 
 /// The codec chip: how pictures arrive now ("PyroWave", "H.264 · NVENC", "JPEG"), a menu with the
@@ -273,6 +333,18 @@ impl ViewSession {
         }
     }
 
+    /// "Single app": show this window of the list (None = back to the list).
+    fn pick_app(&mut self, entry: Option<AppEntry>) {
+        let hwnd = entry.as_ref().map_or(0, |e| e.item.hwnd);
+        if let Some(a) = &mut self.app {
+            (a.fresh, a.size_pending, a.settling, a.chosen) = (false, entry.is_some(), None, entry);
+        }
+        (self.zoom, self.pan) = (1.0, egui::Vec2::ZERO);
+        if let Some(o) = &self.out {
+            let _ = o.send(Outgoing::AppPick(hwnd));
+        }
+    }
+
     fn send(&self, ev: InputEvent) {
         if let Some(o) = &self.out {
             let _ = o.send(Outgoing::Input(ev));
@@ -307,6 +379,8 @@ pub(super) struct PendingAsk {
     pyro: bool,
     /// The other PC can share its clipboard.
     clip: bool,
+    /// It wants one app of this PC ("Single app"), not the screen.
+    app: bool,
     channel: Option<RemoteChannel>,
     at: Instant,
 }
@@ -376,7 +450,47 @@ fn refuse(channel: Option<RemoteChannel>, why: &str) {
     }
 }
 
+/// The window of "Single app" (the chat's window is the root one).
+fn app_window_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("single-app-window")
+}
+
 impl App {
+    /// The remote view takes over the chat's window: everything but "Single app" on a PC, which has a window of its own.
+    pub(super) fn remote_fills_window(&self) -> bool {
+        self.remote.view.as_ref().is_some_and(|s| s.app.is_none() || self.mobile)
+    }
+
+    /// "Single app" on a PC: the other PC's app in a window of its own (the chat's window stays usable).
+    /// Closing that window ends the session.
+    pub(super) fn draw_app_window(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(s) = self.remote.view.as_ref().filter(|s| s.app.is_some() && !self.mobile) else { return };
+        let chosen = s.app.as_ref().and_then(|a| a.chosen.as_ref());
+        let title = format!("{} — {}", chosen.map_or("Choose an app", |c| c.item.title.as_str()), s.name);
+        let mut builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([560.0, 480.0]).with_min_inner_size([320.0, 200.0]);
+        if let Some(icon) = chosen.and_then(|c| c.icon.clone()) {
+            builder = builder.with_icon(icon);
+        }
+        let pal = *pal;
+        let mut closed = false;
+        ctx.show_viewport_immediate(app_window_id(), builder, |ui, _class| {
+            if ui.input(|i| i.viewport().close_requested()) {
+                // Alt+F4 typed while controlling the app is meant for that app (it was sent there).
+                let controlling = self.remote.view.as_ref().is_some_and(|s| s.phase == Phase::Live && s.control && s.input_on);
+                if controlling && ui.input(|i| i.modifiers.alt) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                } else {
+                    closed = true;
+                }
+                return;
+            }
+            self.draw_remote_view(ui, &pal);
+        });
+        if closed {
+            self.stop_view(ctx);
+        }
+    }
+
     // ------------------------------------------------------------- viewer side
 
     /// "See and control screen" on a computer.
@@ -388,10 +502,10 @@ impl App {
             self.toast("You're already looking at another screen. Stop that session first.", ToastKind::Info);
             return;
         }
-        self.remote.ask = Some(AskRemote { peer_id, control: true, use_password: false, password: String::new(), code: String::new() });
+        self.remote.ask = Some(AskRemote { peer_id, control: true, app: false, use_password: false, password: String::new(), code: String::new() });
     }
 
-    fn start_view(&mut self, peer_id: String, control: bool, password: Option<String>, code: Option<String>) {
+    fn start_view(&mut self, peer_id: String, control: bool, password: Option<String>, code: Option<String>, app: bool) {
         let Some(peer) = self.peer(&peer_id) else { return };
         let name = peer.name().to_string();
         let id = self.remote.next();
@@ -399,6 +513,7 @@ impl App {
         let canvas = Arc::new(Mutex::new(Canvas {
             audio_on: self.settings.remote_audio && control,
             clipboard: Some(remote::system_clipboard()),
+            app,
             ..Default::default()
         }));
         let mut s = ViewSession {
@@ -448,6 +563,7 @@ impl App {
             saved_size: None,
             area: egui::Vec2::ZERO,
             type_h: 0.0,
+            app: app.then(AppView::default),
         };
         if self.opts.demo {
             // Demo: a sample desktop, already connected.
@@ -476,7 +592,7 @@ impl App {
             self.remote.view = Some(s);
             return;
         }
-        s.request = RemoteRequest { control, password, code, v: remote::STREAM_VERSION, codecs: RemoteRequest::my_codecs(), clip: true }.encode();
+        s.request = RemoteRequest { control, password, code, v: remote::STREAM_VERSION, codecs: RemoteRequest::my_codecs(), clip: true, app }.encode();
         self.remote.view = Some(s);
         self.open_view();
     }
@@ -488,6 +604,8 @@ impl App {
         let (id, peer_id, who, request, canvas) = (s.id, s.peer_id.clone(), s.name.clone(), s.request.clone(), s.canvas.clone());
         let addr = self.peer(&peer_id).and_then(|p| p.addr());
         let (tx, ctx) = (self.remote.tx.clone(), self.egui_ctx.clone());
+        // An app in a window of its own has to go on while the chat's window is minimized or in the tray.
+        let (app_window, chat_shown) = (s.app.is_some() && !self.mobile, self.usage_active.clone());
         let (Some(net), Some(addr)) = (&self.net, addr) else {
             let _ = tx.send(RemoteMsg::OpenFailed { id, error: format!("{who} can't be reached: its address isn't known yet.") });
             ctx.request_repaint();
@@ -506,6 +624,11 @@ impl App {
                         let _ = tx.send(RemoteMsg::Viewer { id, ev });
                     }
                     ctx.request_repaint();
+                    // This asks for the chat's window, and eframe only runs that one every 100 ms while it is
+                    // minimized or hidden (eframe 0.37 `native/run.rs`, `RequestRepaint`): the app's window asks for itself.
+                    if app_window && !chat_shown.load(Ordering::Relaxed) {
+                        ctx.request_repaint_of(app_window_id());
+                    }
                 });
             }
         });
@@ -627,6 +750,9 @@ impl App {
                                     Outgoing::Screen(i) => remote::send_screen(&ch, i),
                                     Outgoing::Codec(c) => remote::send_codec_choice(&ch, c),
                                     Outgoing::Audio(on) => remote::send_listen(&ch, on),
+                                    Outgoing::AppList => remote::send_app_list_request(&ch),
+                                    Outgoing::AppPick(hwnd) => remote::send_app_pick(&ch, hwnd),
+                                    Outgoing::AppSize(w, h) => remote::send_app_size(&ch, w, h),
                                     Outgoing::Bye => {
                                         remote::send_bye(&ch);
                                         return;
@@ -655,9 +781,15 @@ impl App {
                 }
                 RemoteMsg::Viewer { id, ev } => {
                     let Some(s) = self.remote.view.as_mut().filter(|s| s.id == id) else { continue };
+                    let mut learnt: Option<(String, bool)> = None;
                     match ev {
-                        ViewerEvent::Accepted { control, monitors, screen, .. } => {
+                        ViewerEvent::Accepted { control, monitors, screen, apps, .. } => {
+                            learnt = Some((s.peer_id.clone(), apps));
                             let (again, wanted) = (s.retry.take().is_some(), s.screen);
+                            // A new session on the other PC starts at its list of apps: the one open is opened again from it.
+                            if again && let Some(a) = &mut s.app {
+                                (a.again, a.chosen, a.got_list, a.fresh) = (a.chosen.take(), None, false, false);
+                            }
                             s.monitors = monitors;
                             s.screen = screen;
                             s.phase = Phase::Live;
@@ -695,9 +827,29 @@ impl App {
                             }
                         }
                         // Said no, or stopped by either side: no reconnecting.
-                        ViewerEvent::Denied(reason) | ViewerEvent::Ended(reason) => s.end(ctx, reason),
+                        ViewerEvent::Denied(reason) | ViewerEvent::Ended(reason) => {
+                            let reason = if reason == remote::APP_CLOSED { format!("The app was closed on {}", s.name) } else { reason };
+                            s.end(ctx, reason)
+                        }
                         ViewerEvent::Warning(w) => s.warning = w,
+                        ViewerEvent::Apps(list) => {
+                            let entries: Vec<AppEntry> = list.into_iter().map(|l| app_entry(ctx, l)).collect();
+                            if let Some(a) = &mut s.app {
+                                a.got_list = true;
+                                let again = a.again.take().and_then(|prev| find_again(&entries, &prev.item)).map(|i| entries[i].clone());
+                                a.list = entries;
+                                if again.is_some() {
+                                    s.pick_app(again);
+                                }
+                            }
+                        }
                         ViewerEvent::Frame { .. } => {}
+                    }
+                    // Now it is known whether that PC can share one app (the "Single app" choice is greyed out when it can't).
+                    if let Some((peer_id, apps)) = learnt
+                        && let Some(p) = self.peer_mut(&peer_id)
+                    {
+                        p.single_app = Some(apps);
                     }
                 }
                 RemoteMsg::HostEnded { id, reason } => {
@@ -731,7 +883,7 @@ impl App {
             {
                 let size = [c.width as usize, c.height as usize];
                 let take_all = c.resized || s.tex.is_none() || s.frame_size != size || c.dirty.len() > 48;
-                if s.frame_size != size && !self.mobile && self.opts.screenshot.is_none() {
+                if s.frame_size != size && !self.mobile && self.opts.screenshot.is_none() && s.app.is_none() {
                     s.fit = FIT_TRIES; // the first picture, or another monitor: the window takes its proportions
                 }
                 if take_all {
@@ -766,6 +918,9 @@ impl App {
                 }
                 let new = c.frames.saturating_sub(s.seen_frames);
                 s.seen_frames = c.frames;
+                if new > 0 && let Some(a) = &mut s.app {
+                    a.fresh = true;
+                }
                 if !self.opts.demo {
                     for _ in 0..new.min(120) {
                         s.frames.push_back(Instant::now());
@@ -828,7 +983,7 @@ impl App {
             if from.name.trim().is_empty() { from.host.clone() } else { from.name.clone() }
         });
         let channel = Some(channel);
-        let (h264, pyro, clip) = (req.wants_h264(), req.wants_pyrowave(), req.clip);
+        let (h264, pyro, clip, app) = (req.wants_h264(), req.wants_pyrowave(), req.clip, req.app);
         if !cfg!(windows) || self.opts.demo {
             refuse(channel, "This device can't share its screen. Only Windows PCs can be seen and controlled.");
             return;
@@ -875,7 +1030,7 @@ impl App {
                     self.remote.totp_last = totp_step;
                 }
                 self.remote.tries.remove(&id);
-                self.start_host(ctx, id, name, req.control, true, channel, (h264, pyro, clip));
+                self.start_host(ctx, id, name, req.control, true, channel, (h264, pyro, clip, app));
                 return;
             }
         }
@@ -891,6 +1046,7 @@ impl App {
             h264,
             pyro,
             clip,
+            app,
             channel,
             at: Instant::now(),
         });
@@ -899,7 +1055,13 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
         if !focused && self.settings.notifications {
-            let what = if control { "wants to see and control your screen" } else { "wants to see your screen" };
+            let what = if app {
+                "wants to use an app on this PC"
+            } else if control {
+                "wants to see and control your screen"
+            } else {
+                "wants to see your screen"
+            };
             self.notify(ctx, &name, &format!("{what}. Open LAN Command Chat to answer."), Some(&id));
         }
     }
@@ -914,7 +1076,8 @@ impl App {
         self.toast(format!("{name} tried to reach your screen with {what}."), ToastKind::Warn);
     }
 
-    /// `(h264, pyro, clip)`: what the other PC can show besides JPEG, and whether it shares its clipboard.
+    /// `(h264, pyro, clip, app)`: what the other PC can show besides JPEG, whether it shares its clipboard, and
+    /// whether it wants one app of this PC ("Single app") instead of the screen.
     fn start_host(
         &mut self,
         ctx: &egui::Context,
@@ -923,7 +1086,7 @@ impl App {
         control: bool,
         by_password: bool,
         channel: Option<RemoteChannel>,
-        (h264, pyro, clip): (bool, bool, bool),
+        (h264, pyro, clip, app): (bool, bool, bool, bool),
     ) {
         let mut ctl = HostControl::with_monitors(control, platform::virtual_screen(), platform::monitors());
         // Video when the other PC can show it and the setting allows it (a failing encoder falls back to JPEG).
@@ -933,6 +1096,9 @@ impl App {
         // The sound (sent only when the viewer asks) and, when the viewer can, the shared clipboard.
         ctl.audio = Some(lancc::audio::system_source());
         ctl.clipboard = clip.then(remote::system_clipboard);
+        // This PC can list its windows; the viewer then shares one of them (a window of the list, after the permission).
+        ctl.apps = Some(Arc::new(platform::SystemWindows));
+        ctl.single_app = app;
         let id = self.remote.next();
         if let Some(channel) = channel {
             if let Err(e) = remote::accept(&channel, control, &ctl) {
@@ -951,7 +1117,13 @@ impl App {
                 c.request_repaint();
             });
         }
-        let what = if control { "is seeing and controlling your screen" } else { "is seeing your screen" };
+        let what = if app {
+            "is going to use one of your apps"
+        } else if control {
+            "is seeing and controlling your screen"
+        } else {
+            "is seeing your screen"
+        };
         self.toast(format!("{name} {what}. Click Stop sharing in the red bar to end it."), ToastKind::Warn);
         if by_password && !Self::window_focused(ctx) && self.settings.notifications {
             self.notify(ctx, &name, &format!("Connected with the master password and {what}."), Some(&peer_id));
@@ -967,14 +1139,29 @@ impl App {
         let name = peer.map(|p| p.name().to_string()).unwrap_or_default();
         // That PC announces two-step verification: the code is needed too.
         let two_fa = peer.is_some_and(|p| p.two_fa);
+        // "Single app" needs a Windows PC that says in its announcement that it can (an older version says nothing);
+        // a session that found out otherwise greys it out too.
+        let (is_windows, announced, can_app) = peer.map_or((false, false, None), |p| (p.rec.os == "windows", p.announces_apps, p.single_app));
         let width = (ctx.content_rect().width() - 56.0).clamp(240.0, 500.0);
         let (mut go, mut close) = (false, false);
         let r = egui::Modal::new(Id::unique("remote-ask")).frame(frame).show(ctx, |ui| {
             ui.set_width(width);
             ui.add(egui::Label::new(RichText::new(format!("🖥 {name}'s screen")).family(bold_family()).size(19.0)).wrap());
             ui.add_space(8.0);
-            ui.radio_value(&mut ask.control, true, "See the screen and use its mouse and keyboard");
-            ui.radio_value(&mut ask.control, false, "Only see the screen");
+            if ui.radio(!ask.app && ask.control, "See the screen and use its mouse and keyboard").clicked() {
+                (ask.app, ask.control) = (false, true);
+            }
+            if ui.radio(!ask.app && !ask.control, "Only see the screen").clicked() {
+                (ask.app, ask.control) = (false, false);
+            }
+            let can = is_windows && announced && can_app != Some(false);
+            let single = ui
+                .add_enabled(can, egui::RadioButton::new(ask.app, "Single app…"))
+                .on_hover_text("One app of that PC in a window of its own, with its mouse and keyboard")
+                .on_disabled_hover_text(if is_windows { "Update LAN Command Chat on that PC to use this" } else { "Only Windows PCs can share one app" });
+            if single.clicked() {
+                (ask.app, ask.control) = (true, true);
+            }
             ui.add_space(6.0);
             ui.checkbox(&mut ask.use_password, "Use the master password (no one needs to be there)");
             if ask.use_password {
@@ -1043,7 +1230,7 @@ impl App {
                 return;
             }
             let code = (ask.use_password && !code.is_empty()).then_some(code);
-            self.start_view(ask.peer_id, ask.control, pw, code);
+            self.start_view(ask.peer_id, ask.control, pw, code, ask.app);
         } else if close || r.should_close() {
             self.remote.ask = None;
         }
@@ -1052,13 +1239,19 @@ impl App {
     /// "X wants to see your screen" on the shared PC.
     pub(super) fn draw_remote_prompt(&mut self, ctx: &egui::Context, pal: &Palette, frame: egui::Frame) {
         let Some(p) = self.remote.pending.as_ref() else { return };
-        let (name, ip, verified, control) = (p.name.clone(), p.ip.clone(), p.verified, p.control);
+        let (name, ip, verified, control, app) = (p.name.clone(), p.ip.clone(), p.verified, p.control, p.app);
         let left = ANSWER_WITHIN.saturating_sub(p.at.elapsed()).as_secs();
         let width = (ctx.content_rect().width() - 56.0).clamp(240.0, 520.0);
         let mut answer: Option<Option<bool>> = None; // Some(Some(control)) = allow, Some(None) = deny
         egui::Modal::new(Id::unique("remote-prompt")).frame(frame).show(ctx, |ui| {
             ui.set_width(width);
-            let what = if control { "see and control your screen" } else { "see your screen" };
+            let what = if app {
+                "use an app on this PC"
+            } else if control {
+                "see and control your screen"
+            } else {
+                "see your screen"
+            };
             ui.add(egui::Label::new(RichText::new(format!("🖥 {name} wants to {what}")).family(bold_family()).size(19.0)).wrap());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&ip).color(pal.muted));
@@ -1069,7 +1262,10 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            let detail = if control {
+            let detail = if app {
+                let keys = if control { " and can use your mouse and keyboard in it" } else { "" };
+                format!("If you allow it, {name} sees the list of your open windows, then only the one app it picks (with its menus and dialogs){keys}.")
+            } else if control {
                 format!("If you allow it, {name} sees everything on your screen and can use your mouse and keyboard.")
             } else {
                 format!("If you allow it, {name} sees everything on your screen.")
@@ -1109,7 +1305,7 @@ impl App {
         match answer {
             Some(Some(allow_control)) => {
                 let p = self.remote.pending.take().unwrap();
-                self.start_host(ctx, p.peer_id, p.name, allow_control, false, p.channel, (p.h264, p.pyro, p.clip));
+                self.start_host(ctx, p.peer_id, p.name, allow_control, false, p.channel, (p.h264, p.pyro, p.clip, p.app));
             }
             Some(None) => {
                 let p = self.remote.pending.take().unwrap();
@@ -1145,13 +1341,17 @@ impl App {
         };
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         let secs = h.started.elapsed().as_secs();
-        let text = format!(
-            "● {} is {} your screen · {:02}:{:02}",
-            h.name,
-            if control { "controlling" } else { "seeing" },
-            secs / 60,
-            secs % 60
-        );
+        let text = match h.ctl.shared_app() {
+            Some(app) if app.is_empty() => format!("● {} is choosing an app on this PC · {:02}:{:02}", h.name, secs / 60, secs % 60),
+            Some(app) => format!("● Sharing {app} with {} · {:02}:{:02}", h.name, secs / 60, secs % 60),
+            None => format!(
+                "● {} is {} your screen · {:02}:{:02}",
+                h.name,
+                if control { "controlling" } else { "seeing" },
+                secs / 60,
+                secs % 60
+            ),
+        };
         let mut clicks = (false, false, false); // (toggle control, stop, allow admin windows)
         let bar = |ui: &mut Ui, clicks: &mut (bool, bool, bool)| {
             ui.horizontal_centered(|ui| {
@@ -1252,7 +1452,11 @@ impl App {
         }
         let Some(s) = self.remote.view.as_mut() else { return };
         let live = s.phase == Phase::Live;
-        let capturing = live && s.control && s.input_on && !modal_open && s.retry.is_none();
+        // "Single app" on a PC lives in a window of its own, with a thin bar instead of the full toolbar.
+        let windowed = s.app.is_some() && !mobile;
+        // (Choosing an app, or waiting for its first picture: the keys belong to the list's search box.)
+        let showing = s.app.as_ref().is_none_or(|a| a.chosen.is_some() && a.fresh);
+        let capturing = live && s.control && s.input_on && !modal_open && s.retry.is_none() && showing;
 
         // Keyboard → the other computer (taken out before any button here can react to it).
         if capturing && s.typing.is_none() {
@@ -1301,10 +1505,50 @@ impl App {
         // Toolbar: every control stays visible; on narrow screens (phones) it wraps onto more rows.
         let (mut stop, mut again, mut cancel) = (false, false, false);
         let fps = s.frames.len() / 2;
-        egui::Panel::top("remote-toolbar")
-            .frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.border)).inner_margin(Margin::symmetric(10, 8)))
+        let bar_h = egui::Panel::top("remote-toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .inner_margin(if windowed { Margin::symmetric(8, 4) } else { Margin::symmetric(10, 8) }),
+            )
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                ui.spacing_mut().item_spacing = vec2(8.0, if windowed { 4.0 } else { 8.0 });
+                if windowed {
+                    ui.horizontal(|ui| {
+                        let stop_button = egui::Button::new(RichText::new("■ Stop").color(Color32::WHITE).family(bold_family()))
+                            .fill(if live { RED } else { pal.accent })
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add(stop_button).clicked() {
+                            stop = true;
+                        }
+                        if !live {
+                            let status = match &s.phase {
+                                Phase::Connecting => "connecting…",
+                                Phase::Waiting if s.with_password => "checking the password…",
+                                Phase::Waiting => "waiting for Allow…",
+                                _ => "ended",
+                            };
+                            ui.label(RichText::new(status).size(12.5).color(pal.muted));
+                            return;
+                        }
+                        if s.app.as_ref().is_some_and(|a| a.chosen.is_some()) && ui.button("↩ Change app").on_hover_text("Back to the list of apps").clicked() {
+                            s.pick_app(None);
+                        }
+                        if s.control && s.input_on && ui.button("Type…").on_hover_text("Type or paste text to send").clicked() {
+                            s.typing = if s.typing.is_some() { None } else { Some(String::new()) };
+                        }
+                        quality_menu(ui, s);
+                        if ui.add(egui::Button::new("Stats").selected(s.stats)).on_hover_text("Show speed, codec, size and delay over the picture").clicked() {
+                            s.stats = !s.stats;
+                        }
+                        if let Some(on) = sound_and_clipboard(ui, s, pal) {
+                            self.settings.remote_audio = on; // remembered for the next sessions, and the next runs
+                            let _ = self.store.save_settings(&self.settings);
+                        }
+                    });
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     let stop_label = if live || s.phase == Phase::Waiting || s.phase == Phase::Connecting { "■ Stop" } else { "← Back" };
                     if ui
@@ -1340,6 +1584,9 @@ impl App {
                     }
                     if !live {
                         return;
+                    }
+                    if s.app.as_ref().is_some_and(|a| a.chosen.is_some()) && ui.button("↩ Change app").on_hover_text("Back to the list of apps").clicked() {
+                        s.pick_app(None);
                     }
                     if s.zoom > 1.01 && ui.button(format!("⤢ Fit ({:.0}×)", s.zoom)).on_hover_text("Show the whole screen again").clicked() {
                         s.zoom = 1.0;
@@ -1426,74 +1673,23 @@ impl App {
                             }
                         }
                     }
-                    let names = ["Fast", "Balanced", "Sharp", "Data saver"];
-                    let before = (s.quality, s.fps_cap);
-                    egui::ComboBox::from_id_salt("remote-quality")
-                        .selected_text(names[s.quality as usize])
-                        .show_ui(ui, |ui| {
-                            for (i, n) in names.iter().enumerate() {
-                                let r = ui.selectable_value(&mut s.quality, i as u8, *n);
-                                if i as u8 == remote::DATA_SAVER {
-                                    r.on_hover_text("30 fps, about 3 Mbit/s, pictures no wider than 1920: for slow or metered networks");
-                                }
-                            }
-                        });
-                    // Frame-rate limit: Data saver always uses 30.
-                    let saver = s.quality == remote::DATA_SAVER;
-                    ui.add_enabled_ui(!saver, |ui| {
-                        egui::ComboBox::from_id_salt("remote-fps")
-                            .width(70.0)
-                            .selected_text(format!("{} fps", if saver { 30 } else { s.fps_cap }))
-                            .show_ui(ui, |ui| {
-                                for n in [60, 30] {
-                                    ui.selectable_value(&mut s.fps_cap, n, format!("{n} fps"));
-                                }
-                            });
-                    })
-                    .response
-                    .on_hover_text("The most pictures per second the other computer sends");
-                    if (s.quality, s.fps_cap) != before
-                        && let Some(o) = &s.out
-                    {
-                        let _ = o.send(Outgoing::Quality(s.quality, if saver { 30 } else { s.fps_cap }));
-                    }
+                    quality_menu(ui, s);
                     if ui.add(egui::Button::new("Stats").selected(s.stats).min_size(vec2(0.0, 30.0))).on_hover_text("Show speed, codec, size and delay over the picture").clicked() {
                         s.stats = !s.stats;
                     }
-                    // The other PC's sound, and the shared clipboard.
-                    let (audio_on, host_audio, host_clip) = {
-                        let c = s.canvas.lock().unwrap();
-                        (c.audio_on, c.host_audio, c.host_clip)
-                    };
-                    if host_audio {
-                        let (icon, tip) = if audio_on {
-                            ("🔊", "Sound from the other computer: on (click to turn it off)")
-                        } else {
-                            ("🔇", "Sound from the other computer: off (click to turn it on)")
-                        };
-                        if ui.add(egui::Button::new(icon).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
-                            s.canvas.lock().unwrap().audio_on = !audio_on;
-                            self.settings.remote_audio = !audio_on; // remembered for the next sessions, and the next runs
-                            let _ = self.store.save_settings(&self.settings);
-                            if let Some(o) = &s.out {
-                                let _ = o.send(Outgoing::Audio(!audio_on));
-                            }
-                        }
-                    } else {
-                        ui.label(RichText::new("No audio from this PC").size(12.0).color(pal.muted));
-                    }
-                    if host_clip && s.control {
-                        let tip = "While you control the other computer, what you copy on one is ready to paste on the other (text and pictures)";
-                        if ui.add(egui::Button::new("Share clipboard").selected(s.share_clip).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
-                            s.share_clip = !s.share_clip;
-                        }
+                    if let Some(on) = sound_and_clipboard(ui, s, pal) {
+                        self.settings.remote_audio = on; // remembered for the next sessions, and the next runs
+                        let _ = self.store.save_settings(&self.settings);
                     }
                     if !mobile && ui.add(egui::Button::new("⛶ Full screen").selected(s.fullscreen)).clicked() {
                         s.fullscreen = !s.fullscreen;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(s.fullscreen));
                     }
                 });
-            });
+            })
+            .response
+            .rect
+            .height();
 
         // "Type text" box: a panel under the picture (the window grows by its height, so the picture
         // keeps its size); in full screen a floating bar over the bottom of the picture instead.
@@ -1600,6 +1796,11 @@ impl App {
             s.area = avail.size();
             let phase = s.phase.clone();
             let tex_id = s.tex.as_ref().map(|t| t.id());
+            // "Single app": the list of apps while none is shown (and a spinner until the chosen one's first picture).
+            if phase == Phase::Live && !showing {
+                draw_app_picker(ui, s, pal);
+                return;
+            }
             match (&phase, tex_id) {
                 (Phase::Live, Some(tex_id)) => {
                     let [w, h] = [s.frame_size[0].max(1) as f32, s.frame_size[1].max(1) as f32];
@@ -1738,6 +1939,9 @@ impl App {
             }
         });
 
+        if windowed {
+            app_window_size(s, &ctx, bar_h);
+        }
         if !mobile && self.opts.screenshot.is_none() {
             s.fit_window(&ctx);
         }
@@ -1776,10 +1980,197 @@ impl App {
     }
 }
 
+/// The picture quality and frame-rate menus.
+fn quality_menu(ui: &mut Ui, s: &mut ViewSession) {
+    let names = ["Fast", "Balanced", "Sharp", "Data saver"];
+    let before = (s.quality, s.fps_cap);
+    egui::ComboBox::from_id_salt("remote-quality")
+        .selected_text(names[s.quality as usize])
+        .show_ui(ui, |ui| {
+            for (i, n) in names.iter().enumerate() {
+                let r = ui.selectable_value(&mut s.quality, i as u8, *n);
+                if i as u8 == remote::DATA_SAVER {
+                    r.on_hover_text("30 fps, about 3 Mbit/s, pictures no wider than 1920: for slow or metered networks");
+                }
+            }
+        });
+    // Frame-rate limit: Data saver always uses 30.
+    let saver = s.quality == remote::DATA_SAVER;
+    ui.add_enabled_ui(!saver, |ui| {
+        egui::ComboBox::from_id_salt("remote-fps")
+            .width(70.0)
+            .selected_text(format!("{} fps", if saver { 30 } else { s.fps_cap }))
+            .show_ui(ui, |ui| {
+                for n in [60, 30] {
+                    ui.selectable_value(&mut s.fps_cap, n, format!("{n} fps"));
+                }
+            });
+    })
+    .response
+    .on_hover_text("The most pictures per second the other computer sends");
+    if (s.quality, s.fps_cap) != before
+        && let Some(o) = &s.out
+    {
+        let _ = o.send(Outgoing::Quality(s.quality, if saver { 30 } else { s.fps_cap }));
+    }
+}
+
+/// The other PC's sound button and the shared-clipboard switch. Gives the new sound setting when it was clicked.
+fn sound_and_clipboard(ui: &mut Ui, s: &mut ViewSession, pal: &Palette) -> Option<bool> {
+    let (audio_on, host_audio, host_clip) = {
+        let c = s.canvas.lock().unwrap();
+        (c.audio_on, c.host_audio, c.host_clip)
+    };
+    let mut toggled = None;
+    if host_audio {
+        let (icon, tip) = if audio_on {
+            ("🔊", "Sound from the other computer: on (click to turn it off)")
+        } else {
+            ("🔇", "Sound from the other computer: off (click to turn it on)")
+        };
+        if ui.add(egui::Button::new(icon).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
+            s.canvas.lock().unwrap().audio_on = !audio_on;
+            if let Some(o) = &s.out {
+                let _ = o.send(Outgoing::Audio(!audio_on));
+            }
+            toggled = Some(!audio_on);
+        }
+    } else {
+        ui.label(RichText::new("No audio from this PC").size(12.0).color(pal.muted));
+    }
+    if host_clip && s.control {
+        let tip = "While you control the other computer, what you copy on one is ready to paste on the other (text and pictures)";
+        if ui.add(egui::Button::new("Share clipboard").selected(s.share_clip).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
+            s.share_clip = !s.share_clip;
+        }
+    }
+    toggled
+}
+
+/// "Single app": the list of the other PC's apps to choose from (search, Refresh), or a spinner while the
+/// chosen app's first picture is on its way.
+fn draw_app_picker(ui: &mut Ui, s: &mut ViewSession, pal: &Palette) {
+    let Some(a) = s.app.as_mut() else { return };
+    if let Some(c) = &a.chosen {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.35);
+            ui.add(egui::Spinner::new().size(28.0).color(pal.accent));
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("Opening {}…", c.item.title)).size(15.0).color(Color32::from_gray(220)));
+        });
+        return;
+    }
+    let (mut picked, mut refresh) = (None, false);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        let w = (ui.available_width() - 120.0).max(80.0);
+        ui.add(egui::TextEdit::singleline(&mut a.search).hint_text("Search apps").desired_width(w).margin(Margin::symmetric(8, 6)));
+        refresh = ui.button("⟳ Refresh").on_hover_text("Read the list of apps again").clicked();
+    });
+    ui.add_space(6.0);
+    let q = a.search.trim().to_lowercase();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut any = false;
+        for e in a.list.iter().filter(|e| q.is_empty() || e.item.title.to_lowercase().contains(&q) || e.item.exe.to_lowercase().contains(&q)) {
+            any = true;
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), egui::Sense::click());
+            let painter = ui.painter();
+            if resp.hovered() {
+                painter.rect_filled(rect.shrink2(vec2(8.0, 1.0)), CornerRadius::same(8), pal.accent_soft);
+            }
+            let icon = Rect::from_min_size(rect.left_center() + vec2(18.0, -16.0), vec2(32.0, 32.0));
+            match &e.tex {
+                Some(t) => painter.image(t.id(), icon, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE),
+                None => painter.rect_filled(icon.shrink(4.0), CornerRadius::same(6), pal.surface),
+            };
+            let program = e.item.exe.strip_suffix(".exe").unwrap_or(&e.item.exe);
+            let note = if e.item.min { format!("{program} · minimized") } else { format!("{program} · {}×{}", e.item.w, e.item.h) };
+            let x = icon.right() + 12.0;
+            let clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(rect.right() - 16.0, rect.bottom()));
+            let painter = ui.painter_at(clip);
+            painter.text(Pos2::new(x, rect.top() + 7.0), egui::Align2::LEFT_TOP, &e.item.title, egui::FontId::new(14.0, bold_family()), pal.text);
+            painter.text(Pos2::new(x, rect.top() + 26.0), egui::Align2::LEFT_TOP, note, egui::FontId::proportional(12.0), pal.muted);
+            if resp.clicked() {
+                picked = Some(e.clone());
+            }
+        }
+        if !any {
+            let note = if !a.got_list {
+                "Waiting for the list of apps…"
+            } else if a.list.is_empty() {
+                "No app to share right now."
+            } else {
+                "No app matches."
+            };
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new(note).color(pal.muted)));
+        }
+    });
+    if refresh && let Some(o) = &s.out {
+        let _ = o.send(Outgoing::AppList);
+    }
+    if picked.is_some() {
+        s.pick_app(picked);
+    }
+}
+
+/// "Single app" in its own window: the window takes the size of the other PC's window when the first picture
+/// arrives (the pixels count as points, kept inside the screen); after that, a new size the person gives the
+/// window is passed on to the other PC's window.
+fn app_window_size(s: &mut ViewSession, ctx: &egui::Context, bar_h: f32) {
+    let Some(a) = &mut s.app else { return };
+    let inner = ctx.content_rect().size();
+    let picture = vec2(inner.x, (inner.y - bar_h).max(0.0));
+    if a.size_pending && a.fresh && s.frame_size[0] > 1 {
+        a.size_pending = false;
+        let want = vec2(s.frame_size[0] as f32, s.frame_size[1] as f32);
+        let ppp = ctx.pixels_per_point();
+        let vp = ctx.input(|i| i.viewport().clone());
+        let deco = vp.outer_rect.zip(vp.inner_rect).map(|(o, i)| o.size() - i.size()).unwrap_or(vec2(16.0, 39.0));
+        let work = vp
+            .outer_rect
+            .and_then(|o| platform::work_area_at((o.center().x * ppp) as i32, (o.center().y * ppp) as i32))
+            .map(|(_, _, w, h)| vec2(w as f32, h as f32) / ppp);
+        let mut size = want;
+        if let Some(w) = work {
+            let room = vec2(w.x - deco.x, w.y - deco.y - bar_h).max(vec2(1.0, 1.0));
+            size *= (room.x / want.x).min(room.y / want.y).min(1.0);
+        }
+        let target = vec2(size.x.round().max(1.0), size.y.round().max(1.0) + bar_h.round());
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+        a.settling = Some((target, Instant::now() + Duration::from_millis(1500)));
+        a.sent = want; // (the other PC's window already is this size)
+        ctx.request_repaint();
+        return;
+    }
+    if let Some((target, until)) = a.settling {
+        if (inner - target).abs().max_elem() < 2.0 || Instant::now() > until {
+            a.settling = None;
+            a.sent = picture;
+        }
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return;
+    }
+    if a.chosen.is_none() || !a.fresh || (picture - a.sent).abs().max_elem() < 2.0 {
+        return;
+    }
+    // Dragging an edge changes the size all the time: one message every 100 ms at most (the other PC waits for it to stop).
+    if a.sent_at.is_none_or(|t| t.elapsed() > Duration::from_millis(100)) {
+        if let Some(o) = &s.out {
+            let _ = o.send(Outgoing::AppSize(picture.x.round() as u32, picture.y.round() as u32));
+        }
+        a.sent = picture;
+        a.sent_at = Some(Instant::now());
+    } else {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
 /// Opening or closing "Type…" in a window: the picture keeps its size, so the window grows (or
 /// shrinks) by the height of the typing panel. Full screen and phones are left alone.
 fn grow_for_typing(s: &mut ViewSession, ctx: &egui::Context, mobile: bool) {
-    if mobile || s.fullscreen {
+    if mobile || s.fullscreen || s.app.is_some() {
         return;
     }
     let h = if s.type_h > 1.0 { s.type_h } else { 46.0 }; // (until it was drawn once, a good guess)
@@ -2290,17 +2681,17 @@ impl App {
     /// Demo screens: `remote` (live view), `remote-ask`, `remote-prompt`, `remote-host`.
     pub(super) fn demo_remote(&mut self, ctx: &egui::Context, what: &str) {
         match what {
-            "remote" => self.start_view("demo-build".into(), true, None, None),
+            "remote" => self.start_view("demo-build".into(), true, None, None, false),
             // The Type… box: under the picture (window) or floating over it (full screen).
             "remote-type" | "remote-type-full" => {
-                self.start_view("demo-build".into(), true, None, None);
+                self.start_view("demo-build".into(), true, None, None, false);
                 if let Some(s) = &mut self.remote.view {
                     s.typing = Some("Hello from the other PC".into());
                     s.fullscreen = what == "remote-type-full";
                 }
             }
             "remote-warning" => {
-                self.start_view("demo-build".into(), true, None, None);
+                self.start_view("demo-build".into(), true, None, None, false);
                 if let Some(s) = &mut self.remote.view {
                     s.warning = Some(lancc::platform::ADMIN_WINDOW_BLOCKS.into());
                 }
@@ -2316,13 +2707,14 @@ impl App {
                     h264: false,
                     pyro: false,
                     clip: false,
+                    app: false,
                     channel: None,
                     at: Instant::now(),
                 })
             }
-            "remote-host" => self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false)),
+            "remote-host" => self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false, false)),
             "remote-host-admin" => {
-                self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false));
+                self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false, false));
                 if let Some(h) = &self.remote.host {
                     h.ctl.admin_in_front.store(true, Ordering::Relaxed);
                 }
@@ -2460,5 +2852,22 @@ mod tests {
         d.remote_pw2 = "brand new pw".into();
         let (_, newer) = remote_settings_result(&d, &hash).unwrap();
         assert!(remote::verify_password("brand new pw", &newer));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    fn entry(hwnd: u64, pid: u32, exe: &str, title: &str) -> AppEntry {
+        AppEntry { item: remote::AppItem { hwnd, pid, title: title.into(), exe: exe.into(), w: 1, h: 1, min: false, icon_len: 0 }, tex: None, icon: None }
+    }
+
+    #[test]
+    fn an_app_is_found_again_after_a_dropped_connection() {
+        let list = vec![entry(1, 10, "a.exe", "A"), entry(2, 20, "b.exe", "B - doc"), entry(3, 30, "b.exe", "B - other")];
+        assert_eq!(find_again(&list, &entry(3, 30, "b.exe", "B - renamed").item), Some(2), "the same window");
+        assert_eq!(find_again(&list, &entry(9, 99, "b.exe", "B - doc").item), Some(1), "the same program and title in a new window");
+        assert_eq!(find_again(&list, &entry(9, 99, "b.exe", "B - gone").item), None);
     }
 }

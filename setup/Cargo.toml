@@ -1,6 +1,6 @@
 [package]
 name = "lancc_setup"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 description = "Setup program for LAN Command Chat (per-user, no administrator rights)"
 build = "build.rs"

@@ -289,6 +289,36 @@ the computer in the list). Choose **See the screen and use its mouse and keyboar
   also just ends the session and brings you back to the chat: LAN Command Chat stays open (close it
   again to quit). While you control the other PC, Alt+F4 goes to that PC instead.
 
+### Use a single app
+
+Next to **See the screen and use its mouse and keyboard** and **Only see the screen**, the Remote
+window has a new choice: **Single app…**. Instead of the whole screen you use one app of the other
+PC only.
+
+- The app opens as a normal window on your desktop, with the title and icon of that app and the
+  name of the PC.
+- The permission is the same as remote control: **Allow** on the other PC, or the master password
+  plus the code if two-step verification is on. The list of open apps arrives only after the
+  permission is given. Choose from the list, with icons and a search box (**Refresh** updates it).
+- You see that app's menus, drop-down menus and dialog windows too; the other windows on the PC
+  stay private.
+- If you resize the window on your PC, the app on the other PC changes size too.
+- You hear **only the sound of that app** (Windows 11 and recent Windows 10; on other versions you
+  hear the PC's sound). Shared clipboard, **Stats**, quality, **Data saver** and reconnecting work
+  like in normal remote control.
+- A thin bar at the top has **Stop**, **Change app**, audio, clipboard, **Stats** and quality.
+  Closing the window is the same as **Stop**.
+- If the app is closed on the other PC, you see *"The app was closed on \<PC\>"*.
+- On the other PC the red bar says *"Sharing \<app\> with \<PC\>"* and Stop/Pause work as usual.
+  The chosen app is brought to the front when you use it: if someone puts another window over it,
+  you see that too.
+- On an Android phone the chosen app is shown full screen, with zoom like in normal remote control.
+- Both PCs need version 1.5.0: with an older PC the **Single app…** choice is greyed out and
+  suggests updating it.
+- Everything stays on your local network, encrypted like the rest: no server, no relay.
+- Lighter on the processor: when the app is on a single screen it is captured straight from the
+  graphics card.
+
 **Sound.** During the session you hear the sound of the controlled PC, also on an Android phone.
 Nothing is sent while it is silent; with sound it uses about 1.5 Mbit/s, fine for a local network.
 

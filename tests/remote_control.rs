@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use crossbeam_channel::{Receiver, unbounded};
 use lancc::audio;
-use lancc::remote::{self, Canvas, Clip, Clipboard, ClipboardMaker, Codec, CodecChoice, HostControl, InputEvent, MouseButton, RemoteRequest, ViewerEvent};
+use lancc::remote::{self, Area, Canvas, Clip, Clipboard, ClipboardMaker, Codec, CodecChoice, HostControl, InputEvent, MouseButton, RemoteRequest, ViewerEvent, WinInfo, WindowSystem};
 use lancc::transport::{NodeEvent, RemoteChannel, SendTarget};
 
 /// Connect a viewer to a host; returns (viewer side, host side, request as received).
@@ -101,7 +101,7 @@ fn view_and_control_session() {
 
     let (events, canvas) = start_viewer(v.clone());
     let (control, w, hgt, mons, first) = next_matching(&events, 10, |ev| match ev {
-        ViewerEvent::Accepted { control, screen_w, screen_h, monitors, screen } => Some((control, screen_w, screen_h, monitors, screen)),
+        ViewerEvent::Accepted { control, screen_w, screen_h, monitors, screen, .. } => Some((control, screen_w, screen_h, monitors, screen)),
         _ => None,
     });
     assert!(control);
@@ -550,6 +550,7 @@ fn master_password_and_two_step_code_over_the_wire() {
         v: remote::STREAM_VERSION,
         codecs: RemoteRequest::my_codecs(),
         clip: false,
+        app: false,
     };
     // Password + current code: let in.
     let ev = host_decides(&host, &viewer, req("correct horse", Some(&code)), &hash, &totp, now);
@@ -634,7 +635,7 @@ impl Drop for StopCapture {
 
 /// A fake sound source: a packet every 20 ms while it runs (`running`), counting its starts.
 fn fake_audio(running: Arc<AtomicBool>, starts: Arc<AtomicUsize>) -> audio::Source {
-    Arc::new(move |mut on_packet| {
+    Arc::new(move |mut on_packet, _pid| {
         starts.fetch_add(1, Ordering::Relaxed);
         running.store(true, Ordering::Relaxed);
         let alive = running.clone();
@@ -715,7 +716,7 @@ fn a_host_without_sound_says_so_and_sends_none() {
     ctl.stop.store(true, Ordering::Relaxed);
     host_thread.join().unwrap();
     // A source that can't start (no sound card): the viewer is told and the session goes on.
-    let failing: audio::Source = Arc::new(|_| Err("no sound output on this PC".to_string()));
+    let failing: audio::Source = Arc::new(|_, _| Err("no sound output on this PC".to_string()));
     let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
     let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
     let mut ctl = HostControl::new(false);
@@ -1040,7 +1041,7 @@ fn pure_digital_silence_is_not_sent() {
     // A source that plays nothing at first (all zeros), then a sound: only the sound is sent.
     let loud = Arc::new(AtomicBool::new(false));
     let l = loud.clone();
-    let source: audio::Source = Arc::new(move |mut on_packet| {
+    let source: audio::Source = Arc::new(move |mut on_packet, _pid| {
         let (alive, l) = (Arc::new(AtomicBool::new(true)), l.clone());
         let a = alive.clone();
         thread::spawn(move || {
@@ -1059,4 +1060,269 @@ fn pure_digital_silence_is_not_sent() {
     assert_eq!(audio::decode_packet(&data), Some(ramp()));
     ctl.stop.store(true, Ordering::Relaxed);
     host_thread.join().unwrap();
+}
+
+// ------------------------------------------------------------ Single app
+
+/// A fake set of windows on the shared PC: the host's doings (raising, resizing) are recorded here.
+struct FakeWindows {
+    list: Mutex<Vec<WinInfo>>,
+    foreground: AtomicU32,
+    raised: Mutex<Vec<u64>>,
+    resized: Mutex<Vec<(u64, u32, u32)>>,
+}
+
+impl FakeWindows {
+    fn new(list: Vec<WinInfo>) -> Arc<FakeWindows> {
+        Arc::new(FakeWindows { list: Mutex::new(list), foreground: AtomicU32::new(0), raised: Mutex::default(), resized: Mutex::default() })
+    }
+    fn raised(&self) -> Vec<u64> {
+        self.raised.lock().unwrap().clone()
+    }
+    fn resized(&self) -> Vec<(u64, u32, u32)> {
+        self.resized.lock().unwrap().clone()
+    }
+    fn close(&self, hwnd: u64) {
+        self.list.lock().unwrap().retain(|w| w.hwnd != hwnd);
+    }
+}
+
+impl WindowSystem for FakeWindows {
+    fn windows(&self, details: bool) -> Vec<WinInfo> {
+        let mut all = self.list.lock().unwrap().clone();
+        if !details {
+            all.iter_mut().for_each(|w| (w.title, w.class, w.exe) = Default::default());
+        }
+        all
+    }
+    fn icon(&self, hwnd: u64) -> Option<Vec<u8>> {
+        (hwnd == 100).then(|| vec![1, 2, 3, 4])
+    }
+    fn raise(&self, hwnd: u64) {
+        self.raised.lock().unwrap().push(hwnd);
+        let pid = self.list.lock().unwrap().iter().find(|w| w.hwnd == hwnd).map_or(0, |w| w.pid);
+        self.foreground.store(pid, Ordering::Relaxed);
+    }
+    fn foreground_pid(&self) -> u32 {
+        self.foreground.load(Ordering::Relaxed)
+    }
+    fn resize(&self, hwnd: u64, w: u32, h: u32) {
+        self.resized.lock().unwrap().push((hwnd, w, h));
+    }
+}
+
+fn window(hwnd: u64, pid: u32, title: &str, rect: Area) -> WinInfo {
+    WinInfo { hwnd, pid, title: title.into(), exe: format!("prog{pid}.exe"), rect, shown: true, ..Default::default() }
+}
+
+/// Notepad (100) with a menu hanging out of its bottom edge (101) and a second Notepad window of its own right
+/// beside it (102: not part of the first one's zone), a calculator (200), this program's own window, and one that
+/// Windows hides.
+fn fake_desktop() -> Arc<FakeWindows> {
+    let mut menu = window(101, 20, "", (250, 400, 100, 60));
+    menu.owner = 100;
+    menu.popup = true;
+    let mut hidden = window(400, 40, "Hidden", (0, 0, 100, 100));
+    hidden.shown = false;
+    FakeWindows::new(vec![
+        menu,
+        window(100, 20, "Notepad", (200, 100, 400, 300)),
+        window(102, 20, "Notepad (second window)", (604, 100, 200, 300)),
+        window(200, 30, "Calculator", (900, 50, 300, 400)),
+        window(300, std::process::id(), "LAN Command Chat", (0, 0, 800, 600)),
+        hidden,
+    ])
+}
+
+/// A fake screen that notes which part of the desktop it was asked for and gives a picture of that size.
+fn recording_screen(areas: Arc<Mutex<Vec<Option<Area>>>>) -> impl FnMut(Option<Area>, u32, &mut Vec<u8>) -> Option<(u32, u32, Option<bool>)> {
+    move |area, _max_w, out| {
+        areas.lock().unwrap().push(area);
+        let (w, h) = area.map_or((320, 200), |a| (a.2 as u32, a.3 as u32));
+        *out = solid(w, h, [200, 40, 10, 255]);
+        Some((w, h, None))
+    }
+}
+
+const DESKTOP: Area = (0, 0, 1920, 1080);
+
+#[test]
+fn one_app_is_listed_after_the_permission_chosen_from_the_list_and_driven_by_zone_positions() {
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, req) = connect(&viewer, &host, RemoteRequest { control: true, v: remote::STREAM_VERSION, app: true, ..Default::default() });
+    assert!(req.app, "the host reads that the viewer wants one app");
+    let (events, canvas) = start_viewer_with(v.clone(), Canvas { app: true, ..Default::default() });
+    assert!(events.recv_timeout(Duration::from_millis(500)).is_err(), "nothing, not even the list, before the host lets the viewer in");
+
+    let win = fake_desktop();
+    let (areas, got): (Arc<Mutex<Vec<Option<Area>>>>, Arc<Mutex<Vec<InputEvent>>>) = Default::default();
+    let heard: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+    let sound = heard.clone();
+    let mut ctl = HostControl::with_monitors(true, DESKTOP, vec![remote::Monitor { x: 0, y: 0, w: 1920, h: 1080, primary: true }]);
+    ctl.apps = Some(win.clone());
+    ctl.single_app = true;
+    ctl.audio = Some(Arc::new(move |_, pid| {
+        sound.lock().unwrap().push(pid);
+        Ok(Box::new(()) as Box<dyn Send>)
+    }));
+    remote::accept(&h, true, &ctl).unwrap();
+    let (host_ctl, sink, seen) = (ctl.clone(), got.clone(), areas.clone());
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(move |ev: &InputEvent| sink.lock().unwrap().push(ev.clone()));
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, recording_screen(seen), inject));
+
+    // The viewer is told the host knows "Single app", and nothing about the PC's monitors; then the list comes.
+    let (apps, monitors) = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Accepted { apps, monitors, .. } => Some((apps, monitors)),
+        _ => None,
+    });
+    assert!(apps && monitors.is_empty());
+    let list = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Apps(list) => Some(list),
+        _ => None,
+    });
+    let seen_list: Vec<(u64, &str)> = list.iter().map(|(i, _)| (i.hwnd, i.title.as_str())).collect();
+    assert_eq!(
+        seen_list,
+        vec![(100, "Notepad"), (102, "Notepad (second window)"), (200, "Calculator")],
+        "no menu, no hidden window, not this program"
+    );
+    assert_eq!((list[0].1.clone(), list[1].1.clone()), (Some(vec![1, 2, 3, 4]), None), "the icon of the first");
+    assert_eq!((list[0].0.exe.as_str(), list[0].0.w, list[0].0.h), ("prog20.exe", 400, 300));
+
+    // While the viewer is choosing, no picture is taken and no input is applied.
+    thread::sleep(Duration::from_millis(400));
+    remote::send_input(&v, &InputEvent::Move { x: 0.5, y: 0.5 }).unwrap();
+    // A window that was not in the list (this program's, a hidden one, a made-up one) is ignored.
+    for hwnd in [300, 400, 101, 12_345] {
+        remote::send_app_pick(&v, hwnd).unwrap();
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(areas.lock().unwrap().is_empty() && win.raised().is_empty() && got.lock().unwrap().is_empty());
+
+    // Notepad: raised, and only its zone (the window and its menu, not the second Notepad window 4 pixels beside it) is taken and sent.
+    remote::send_app_pick(&v, 100).unwrap();
+    let zone: Area = (200, 100, 400, 360);
+    assert!(wait_until(10, || canvas.lock().unwrap().width == 400), "the picture is the zone");
+    assert_eq!(canvas.lock().unwrap().height, 360);
+    assert_eq!(win.raised(), vec![100]);
+    assert!(areas.lock().unwrap().iter().all(|a| *a == Some(zone)), "nothing outside the zone is ever taken");
+    // The sound is asked for with the program's process id.
+    remote::send_listen(&v, true).unwrap();
+    assert!(wait_until(5, || heard.lock().unwrap().last() == Some(&Some(20))));
+
+    // Positions are positions in the zone's picture; ones outside it are brought to its edge.
+    remote::send_input(&v, &InputEvent::Move { x: 0.5, y: 0.5 }).unwrap();
+    remote::send_input(&v, &InputEvent::Move { x: 5.0, y: -3.0 }).unwrap();
+    assert!(wait_until(5, || got.lock().unwrap().len() == 2));
+    let (cx, cy) = remote::to_desktop(0.5, 0.5, Some(zone), DESKTOP);
+    assert!((cx - 400.0 / 1920.0).abs() < 1e-6 && (cy - 280.0 / 1080.0).abs() < 1e-6);
+    let (ex, ey) = remote::to_desktop(1.0, 0.0, Some(zone), DESKTOP);
+    assert_eq!(*got.lock().unwrap(), vec![InputEvent::Move { x: cx, y: cy }, InputEvent::Move { x: ex, y: ey }]);
+    assert!((ex - 600.0 / 1920.0).abs() < 1e-6 && (ey - 100.0 / 1080.0).abs() < 1e-6, "the zone's top-right corner");
+
+    // A click or a key brings the program to the front first, unless it (or one of its menus) already is.
+    let left = |down| InputEvent::Button { button: MouseButton::Left, down, ctrl: false, shift: false };
+    win.foreground.store(999, Ordering::Relaxed);
+    remote::send_input(&v, &left(true)).unwrap();
+    assert!(wait_until(5, || got.lock().unwrap().len() == 3));
+    assert_eq!(win.raised(), vec![100, 100]);
+    remote::send_input(&v, &left(false)).unwrap();
+    remote::send_input(&v, &InputEvent::Key { vk: 0x41, ctrl: false, shift: false, alt: false, win: false }).unwrap();
+    assert!(wait_until(5, || got.lock().unwrap().len() == 5));
+    assert_eq!(win.raised(), vec![100, 100], "it is in front now");
+    win.foreground.store(999, Ordering::Relaxed);
+    remote::send_input(&v, &InputEvent::Text { text: "x".into() }).unwrap();
+    assert!(wait_until(5, || got.lock().unwrap().len() == 6));
+    assert_eq!(win.raised(), vec![100, 100, 100]);
+
+    // A resize is applied once the viewer stops asking, and only the last size counts.
+    remote::send_app_size(&v, 650, 480).unwrap();
+    remote::send_app_size(&v, 700, 500).unwrap();
+    assert!(wait_until(5, || !win.resized().is_empty()));
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(win.resized(), vec![(100, 700, 500)]);
+
+    // Back to the list: pictures stop, and the list comes again (also when it is asked for).
+    remote::send_app_pick(&v, 0).unwrap();
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Apps(_)).then_some(()));
+    thread::sleep(Duration::from_millis(300));
+    let taken = areas.lock().unwrap().len();
+    remote::send_app_list_request(&v).unwrap();
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Apps(_)).then_some(()));
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(areas.lock().unwrap().len(), taken, "nothing is taken while the viewer chooses");
+    let before = got.lock().unwrap().len();
+    remote::send_input(&v, &InputEvent::Move { x: 0.1, y: 0.1 }).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(got.lock().unwrap().len(), before, "no input while no window is shared");
+
+    // The calculator is chosen and then closed on the host: the session ends and says why.
+    remote::send_app_pick(&v, 200).unwrap();
+    assert!(wait_until(10, || canvas.lock().unwrap().width == 300 && canvas.lock().unwrap().height == 400));
+    win.close(200);
+    let why = next_matching(&events, 15, |ev| match ev {
+        ViewerEvent::Ended(r) => Some(r),
+        _ => None,
+    });
+    assert_eq!(why, remote::APP_CLOSED);
+    assert_eq!(host_thread.join().unwrap(), remote::APP_CLOSED);
+}
+
+#[test]
+fn a_viewer_asking_for_one_app_leaves_a_host_that_cannot_share_one() {
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, req) = connect(&viewer, &host, RemoteRequest { control: true, v: remote::STREAM_VERSION, app: true, ..Default::default() });
+    assert!(req.app);
+    // An older host reads the request without knowing `app`, and its `A` has no `apps`: it would share the whole screen.
+    let ctl = HostControl::new(true);
+    remote::accept(&h, true, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+    let (events, canvas) = start_viewer_with(v, Canvas { app: true, ..Default::default() });
+    let apps = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Accepted { apps, .. } => Some(apps),
+        _ => None,
+    });
+    assert!(!apps);
+    let why = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Ended(r) => Some(r),
+        _ => None,
+    });
+    assert_eq!(why, remote::APP_NEEDS_UPDATE);
+    assert_eq!(canvas.lock().unwrap().frames, 0, "no picture of the screen was taken in");
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn the_app_messages_are_only_used_when_both_sides_use_them() {
+    // (the host knows "Single app", and the session is about it) for an old host and for a new host in a normal session.
+    for supports in [false, true] {
+        let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+        let (v, h, req) = connect(&viewer, &host, RemoteRequest { control: true, v: remote::STREAM_VERSION, ..Default::default() });
+        assert!(!req.app);
+        let win = fake_desktop();
+        let mut ctl = HostControl::new(true);
+        if supports {
+            ctl.apps = Some(win.clone());
+        }
+        remote::accept(&h, true, &ctl).unwrap();
+        let host_ctl = ctl.clone();
+        let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+        let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+        let rx = raw_messages(v.clone());
+        let (json, _) = next_tagged(&rx, b'A', 5_000).expect("accepted");
+        let a: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(a.get("apps").is_some(), supports, "`apps` is said only by a host that can, and left out otherwise: {a}");
+        // Even if a viewer sends the new messages, they do nothing here and no list ever comes.
+        remote::send_app_list_request(&v).unwrap();
+        remote::send_app_pick(&v, 100).unwrap();
+        remote::send_app_size(&v, 500, 500).unwrap();
+        assert!(next_tagged(&rx, b'a', 1_200).is_none(), "no list unless the session is about one app");
+        assert!(win.raised().is_empty() && win.resized().is_empty());
+        ctl.stop.store(true, Ordering::Relaxed);
+        host_thread.join().unwrap();
+        std::mem::forget((host, viewer));
+    }
 }

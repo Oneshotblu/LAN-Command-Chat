@@ -82,6 +82,9 @@ pub struct Announce {
     /// this PC on with Wake-on-LAN. Empty on phones and from versions before 1.3.4.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mac: String,
+    /// This PC can share one app ("Single app"). Absent from older versions and from phones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub apps: bool,
 }
 
 impl Announce {
@@ -100,6 +103,7 @@ impl Announce {
             two_fa: false,
             dnd: false,
             mac: String::new(),
+            apps: false,
         }
     }
 
@@ -264,18 +268,19 @@ mod tests {
         a.two_fa = true;
         a.dnd = true;
         a.mac = "AA:BB:CC:DD:EE:FF".into();
+        a.apps = true;
         let back = Announce::decode(&a.encode()).unwrap();
         assert_eq!(back.addrs, a.addrs);
-        assert!(back.two_fa && back.dnd);
+        assert!(back.two_fa && back.dnd && back.apps);
         assert_eq!(back.mac, a.mac);
         // From a version before 1.0.15: no addresses, no two-step flag.
         let old = br#"{"app":"lancc","v":1,"kind":"hello","device_id":"x","name":"n","host":"h","port":1,"key":"00"}"#;
         let o = Announce::decode(old).expect("old announcements still parse");
-        assert!(o.addrs.is_empty() && !o.two_fa && !o.dnd && o.mac.is_empty());
+        assert!(o.addrs.is_empty() && !o.two_fa && !o.dnd && o.mac.is_empty() && !o.apps);
         // Nothing extra is sent when there's nothing to say.
         let plain = Announce::new(AnnounceKind::Hello, "abc", "Desk", "DESK-PC", 47821, "00ff").encode();
         let text = String::from_utf8(plain).unwrap();
-        assert!(!text.contains("addrs") && !text.contains("two_fa") && !text.contains("dnd") && !text.contains("mac"));
+        assert!(!text.contains("addrs") && !text.contains("two_fa") && !text.contains("dnd") && !text.contains("mac") && !text.contains("apps"));
     }
 
     #[test]

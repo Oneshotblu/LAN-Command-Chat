@@ -121,6 +121,8 @@ impl App {
         announce.dnd = self.settings.do_not_disturb;
         // So the others can turn this PC on while it's off (Windows only).
         announce.mac = lancc::wol::own_mac().unwrap_or_default();
+        // So the others know before any session that this PC can share one app (Windows only).
+        announce.apps = cfg!(windows);
         let (discovery, discovery_error) =
             match Discovery::start(self.discovery_config(), announce, disc_tx, waker.clone()) {
                 Ok(d) => (Some(d), None),
@@ -383,6 +385,7 @@ impl App {
             let moved = p.note_addrs(&visible, ip);
             p.two_fa = a.two_fa;
             p.dnd = a.dnd;
+            p.announces_apps = a.apps;
             let changed = p.rec.name != a.name
                 || p.rec.host != a.host
                 || moved
@@ -425,6 +428,7 @@ impl App {
             p.announced_key = key;
             p.two_fa = a.two_fa;
             p.dnd = a.dnd;
+            p.announces_apps = a.apps;
             p.preferred = self.store.get(&format!("pref_ip:{}", a.device_id)).and_then(|s| s.parse().ok());
             p.note_addrs(&visible, ip);
             self.peers.push(p);

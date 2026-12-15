@@ -23,6 +23,15 @@
 //!
 //! Older versions ignore every tag they don't know, and the new ones are only used when both sides
 //! said so (`audio` and `clip` in `A`, `clip` in the request; sound only after `L`).
+//!
+//! "Single app" shows one program of the shared PC in a window of its own (only when both sides say so:
+//! `app` in the request, `apps` in `A`, both omitted when false). After the permission the host sends
+//! `a` (the windows that can be shared: a JSON list, the PNG icons follow as data) and the viewer answers
+//! `h` (share this window of the list; 0 = back to the list). Besides that the viewer may send `g` (send the
+//! list again) and `z` (make that window this size). Then the pictures are only the window and the menus and
+//! dialogs of its program (the windows it owns, and its popups), and mouse positions (0..1) are positions inside
+//! that picture. The sound (`M`) is the program's own when Windows can tell it apart (see `audio`). When the
+//! program is closed the host says `B` with `APP_CLOSED`.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Cursor};
@@ -35,7 +44,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audio;
 use crate::frames::{self, Rect};
-pub use crate::platform::Monitor;
+pub use crate::platform::{Monitor, WinInfo, WindowSystem};
 use crate::transport::RemoteChannel;
 use crate::video::max_parallel;
 
@@ -59,6 +68,10 @@ pub struct RemoteRequest {
     /// The viewer can share its clipboard (text and pictures) while it controls the PC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clip: bool,
+    /// "Single app": the viewer wants one program of this PC, not the screen. A host that doesn't know
+    /// it says `apps: false` in `A` and the viewer leaves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app: bool,
 }
 
 impl RemoteRequest {
@@ -143,6 +156,9 @@ struct Accepted {
     /// The host shares its clipboard in this session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     clip: bool,
+    /// The host can share one program ("Single app").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    apps: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +276,151 @@ struct AudioState {
 #[derive(Serialize, Deserialize)]
 struct ClipHead {
     kind: String,
+}
+
+/// One window the viewer may share ("Single app"). Its PNG icon, `icon_len` bytes (0 = none), is in the
+/// data of the message, in the order of the list.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct AppItem {
+    /// The window (an HWND): what the viewer sends back to choose it.
+    pub hwnd: u64,
+    pub pid: u32,
+    pub title: String,
+    /// The program's file name (notepad.exe).
+    pub exe: String,
+    pub w: u32,
+    pub h: u32,
+    #[serde(default)]
+    pub min: bool,
+    #[serde(default)]
+    pub icon_len: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AppList {
+    apps: Vec<AppItem>,
+}
+
+/// The viewer shares this window of the last list (0 = back to the list).
+#[derive(Serialize, Deserialize)]
+struct AppPick {
+    hwnd: u64,
+}
+
+/// The viewer wants the shared window this big (pixels).
+#[derive(Serialize, Deserialize)]
+struct AppSize {
+    w: u32,
+    h: u32,
+}
+
+/// What the host says when the shared program is gone.
+pub const APP_CLOSED: &str = "The app was closed.";
+/// What the viewer says when the host can't share one program.
+pub const APP_NEEDS_UPDATE: &str = "Update LAN Command Chat on that PC to use this.";
+/// The most windows listed, and the biggest icon (PNG bytes) taken for one.
+const APP_LIST_MAX: usize = 200;
+const APP_ICON_MAX: usize = 8 * 1024;
+/// A window of the same program this close to the shared one (pixels) is part of it: menus, tooltips, dialogs.
+const ZONE_REACH: i32 = 8;
+/// A resize is applied when the viewer hasn't asked for another for this long (dragging an edge asks all the time).
+const RESIZE_AFTER: Duration = Duration::from_millis(300);
+/// The smallest side a viewer can make the shared window.
+const MIN_SIDE: u32 = 120;
+/// Windows that belong to Windows' own desktop, never offered.
+const SHELL_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+/// Menus and tooltips (also popups by style, which is what the real window list says).
+const POPUP_CLASSES: [&str; 2] = ["#32768", "tooltips_class32"];
+/// How many owners up a window is followed to find the shared one.
+const OWNER_DEPTH: usize = 8;
+
+/// A part of the desktop in pixels: (x, y, width, height).
+pub type Area = (i32, i32, i32, i32);
+
+/// The windows to offer in the list: on screen, a program's own window (no owner, not a tool window, with a
+/// title), not this program (its main window, the red bar, the app windows) and not Windows' desktop.
+pub fn app_candidates(all: &[WinInfo], own_pid: u32) -> Vec<&WinInfo> {
+    all.iter()
+        .filter(|w| {
+            w.shown
+                && w.owner == 0
+                && !w.tool
+                && w.pid != own_pid
+                && w.pid != 0
+                && !w.title.trim().is_empty()
+                && w.rect.2 > 0
+                && w.rect.3 > 0
+                && !SHELL_CLASSES.contains(&w.class.as_str())
+        })
+        .take(APP_LIST_MAX)
+        .collect()
+}
+
+/// The windows that belong to the shared one `hwnd` (of program `pid`): those on screen that it owns (a dialog, or a
+/// dialog of a dialog: the `GetWindow(GW_OWNER)` chain) and the popups, menus and tooltips of that program. A second
+/// main window of the same program (a second Chrome window) is not part of it.
+pub fn zone_windows(all: &[WinInfo], hwnd: u64, pid: u32) -> Vec<Area> {
+    fn owned<'a>(all: &'a [WinInfo], mut w: &'a WinInfo, hwnd: u64) -> bool {
+        for _ in 0..OWNER_DEPTH {
+            if w.owner == hwnd {
+                return true;
+            }
+            match all.iter().find(|o| o.hwnd == w.owner) {
+                Some(o) if w.owner != 0 => w = o,
+                _ => return false,
+            }
+        }
+        false
+    }
+    all.iter()
+        .filter(|w| w.pid == pid && w.hwnd != hwnd && w.shown && !w.minimized)
+        .filter(|w| owned(all, w, hwnd) || w.popup || POPUP_CLASSES.iter().any(|c| w.class.starts_with(c)))
+        .map(|w| w.rect)
+        .collect()
+}
+
+/// What is sent for a shared window: its rectangle joined with those of `same_program` (`zone_windows`: menus, dialogs,
+/// tooltips) that touch it, kept inside the `desktop`, with even sides (video wants that).
+/// None when nothing of it is on the desktop.
+pub fn app_zone(main: Area, same_program: &[Area], desktop: Area) -> Option<Area> {
+    let edges = |a: Area| (a.0, a.1, a.0 + a.2, a.1 + a.3);
+    let (ml, mt, mr, mb) = edges(main);
+    let (mut l, mut t, mut r, mut b) = (ml, mt, mr, mb);
+    for o in same_program.iter().filter(|o| o.2 > 0 && o.3 > 0) {
+        let (ol, ot, o_r, ob) = edges(*o);
+        if ol < mr + ZONE_REACH && o_r > ml - ZONE_REACH && ot < mb + ZONE_REACH && ob > mt - ZONE_REACH {
+            (l, t, r, b) = (l.min(ol), t.min(ot), r.max(o_r), b.max(ob));
+        }
+    }
+    let (dl, dt, dr, db) = edges(desktop);
+    let (l, t, r, b) = (l.max(dl), t.max(dt), r.min(dr), b.min(db));
+    let (w, h) = ((r - l).max(0) & !1, (b - t).max(0) & !1);
+    (w >= 2 && h >= 2).then_some((l, t, w, h))
+}
+
+/// The size a viewer's "make that window this big" can ask for: not tiny, not bigger than the desktop.
+pub fn resize_target(w: u32, h: u32, desktop: Area) -> (u32, u32) {
+    let most = |d: i32| if d > 0 { (d as u32).max(MIN_SIDE) } else { 16_384 };
+    (w.clamp(MIN_SIDE, most(desktop.2)), h.clamp(MIN_SIDE, most(desktop.3)))
+}
+
+/// The list of windows as the viewer reads it: each with its icon. None when the message doesn't add up.
+fn parse_apps(json: &[u8], data: &[u8]) -> Option<Vec<(AppItem, Option<Vec<u8>>)>> {
+    let list: AppList = serde_json::from_slice(json).ok()?;
+    let mut at = 0usize;
+    let mut out = Vec::new();
+    for mut item in list.apps.into_iter().take(APP_LIST_MAX) {
+        let len = item.icon_len as usize;
+        let icon = match len {
+            0 => None,
+            1..=APP_ICON_MAX if at + len <= data.len() => Some(data[at..at + len].to_vec()),
+            _ => return None,
+        };
+        at += len;
+        item.title = item.title.chars().take(200).collect();
+        out.push((item, icon));
+    }
+    Some(out)
 }
 
 // ------------------------------------------------------------ master password
@@ -868,6 +1029,28 @@ pub struct HostControl {
     pub audio: Option<audio::Source>,
     /// Opens the clipboard to share with the viewer (None = not shared).
     pub clipboard: Option<ClipboardMaker>,
+    /// The windows of this PC (None = this host can't share one program).
+    pub apps: Option<Arc<dyn WindowSystem>>,
+    /// This session shares one program ("Single app"), not the screen. Set before the session starts.
+    pub single_app: bool,
+    app: Arc<std::sync::Mutex<AppShare>>,
+}
+
+/// What the host keeps about a "Single app" session.
+#[derive(Default)]
+struct AppShare {
+    /// The windows of the last list sent: only these can be chosen.
+    listed: Vec<u64>,
+    /// The chosen window and its program's process id (None = the viewer is still choosing).
+    chosen: Option<(u64, u32)>,
+    /// What the chosen program is called (for the red bar).
+    name: String,
+    /// The part of the desktop being shared, found again before every picture (None = nothing to share now).
+    zone: Option<Area>,
+    /// The list has to be sent: when the viewer is let in, and when it asks again.
+    send_list: bool,
+    /// A resize the viewer asked for, and when it asked.
+    resize: Option<(u32, u32, Instant)>,
 }
 
 impl HostControl {
@@ -894,7 +1077,21 @@ impl HostControl {
             listen: Arc::new(AtomicBool::new(false)),
             audio: None,
             clipboard: None,
+            apps: None,
+            single_app: false,
+            app: Arc::new(std::sync::Mutex::new(AppShare { send_list: true, ..Default::default() })),
         }
+    }
+
+    /// The program being shared: None when this session shares the screen, Some("") while the viewer is
+    /// still choosing, else its name.
+    pub fn shared_app(&self) -> Option<String> {
+        self.single_app.then(|| self.app.lock().unwrap().name.clone())
+    }
+
+    /// The process id of the shared program (for the sound).
+    fn app_pid(&self) -> Option<u32> {
+        self.app.lock().unwrap().chosen.map(|(_, pid)| pid)
     }
 
     fn choice(&self) -> CodecChoice {
@@ -913,8 +1110,11 @@ impl HostControl {
         v
     }
 
-    /// The area being shared, in desktop pixels (None = the whole desktop).
-    fn area(&self) -> Option<(i32, i32, i32, i32)> {
+    /// The area being shared, in desktop pixels (None = the whole desktop; in "Single app" the window's zone).
+    fn area(&self) -> Option<Area> {
+        if self.single_app {
+            return self.app.lock().unwrap().zone;
+        }
         let i = self.screen.load(Ordering::Relaxed);
         self.monitors.get(usize::try_from(i).ok()?).map(|m| (m.x, m.y, m.w, m.h))
     }
@@ -978,15 +1178,18 @@ impl Drop for KeepAwake {
 
 /// Tell the viewer it was let in (with the monitors it can choose from).
 pub fn accept(ch: &RemoteChannel, control: bool, ctl: &HostControl) -> io::Result<()> {
+    // (One program only: the viewer isn't told how the PC's screens are laid out.)
+    let whole = !ctl.single_app;
     let a = Accepted {
         control,
-        screen_w: ctl.desktop.2.max(0) as u32,
-        screen_h: ctl.desktop.3.max(0) as u32,
-        monitors: ctl.monitors.to_vec(),
-        screen: ctl.screen.load(Ordering::Relaxed),
+        screen_w: if whole { ctl.desktop.2.max(0) as u32 } else { 0 },
+        screen_h: if whole { ctl.desktop.3.max(0) as u32 } else { 0 },
+        monitors: if whole { ctl.monitors.to_vec() } else { Vec::new() },
+        screen: if whole { ctl.screen.load(Ordering::Relaxed) } else { -1 },
         codecs: ctl.offered(),
         audio: ctl.audio.is_some(),
         clip: ctl.clipboard.is_some(),
+        apps: ctl.apps.is_some(),
     };
     ch.send_msg(b'A', &serde_json::to_vec(&a).unwrap(), &[])
 }
@@ -1059,7 +1262,7 @@ fn send_audio(ch: &RemoteChannel, ctl: &HostControl, source: &audio::Source, end
             while rx.try_recv().is_ok() {}
         } else if capture.is_none() && !failed {
             let tx = tx.clone();
-            match source(Box::new(move |pcm| drop(tx.try_send(pcm)))) {
+            match source(Box::new(move |pcm| drop(tx.try_send(pcm))), ctl.app_pid()) {
                 Ok(c) => capture = Some(c),
                 Err(_) => {
                     failed = true;
@@ -1078,6 +1281,111 @@ fn send_audio(ch: &RemoteChannel, ctl: &HostControl, source: &audio::Source, end
     }
 }
 
+/// "Single app": the viewer chose a window (0 = back to the list). Only a window of the last list that is
+/// still there and still fit to share counts; anything else is ignored.
+fn choose_app(ctl: &HostControl, hwnd: u64) {
+    let Some(ws) = &ctl.apps else { return };
+    if hwnd == 0 {
+        let mut a = ctl.app.lock().unwrap();
+        (a.chosen, a.zone, a.send_list) = (None, None, true);
+        a.name.clear();
+        return;
+    }
+    if !ctl.app.lock().unwrap().listed.contains(&hwnd) {
+        return;
+    }
+    let all = ws.windows(true);
+    let Some(w) = app_candidates(&all, std::process::id()).into_iter().find(|w| w.hwnd == hwnd) else { return };
+    {
+        let mut a = ctl.app.lock().unwrap();
+        a.chosen = Some((w.hwnd, w.pid));
+        a.name = if w.exe.is_empty() { w.title.clone() } else { w.exe.strip_suffix(".exe").unwrap_or(&w.exe).to_string() };
+        (a.zone, a.resize) = (None, None);
+    }
+    ws.raise(hwnd);
+}
+
+/// "Single app": may this input be applied? Only while a window is shared (positions mean positions in its
+/// picture). A click or a key first brings that program to the front, so it doesn't land on something else.
+fn app_input_ok(ctl: &HostControl, ev: &InputEvent) -> bool {
+    let (zone, chosen) = {
+        let a = ctl.app.lock().unwrap();
+        (a.zone, a.chosen)
+    };
+    let (Some(_), Some((hwnd, pid)), Some(ws)) = (zone, chosen, &ctl.apps) else { return false };
+    if matches!(ev, InputEvent::Button { down: true, .. } | InputEvent::Key { .. } | InputEvent::Text { .. }) && ws.foreground_pid() != pid {
+        ws.raise(hwnd);
+    }
+    true
+}
+
+/// Send the windows that can be shared, and remember which: the viewer can only choose from this list.
+fn send_app_list(ch: &RemoteChannel, ws: &dyn WindowSystem, app: &std::sync::Mutex<AppShare>) -> io::Result<()> {
+    let all = ws.windows(true);
+    let (mut apps, mut data, mut listed) = (Vec::new(), Vec::new(), Vec::new());
+    for w in app_candidates(&all, std::process::id()) {
+        let icon = ws.icon(w.hwnd).filter(|p| p.len() <= APP_ICON_MAX).unwrap_or_default();
+        apps.push(AppItem {
+            hwnd: w.hwnd,
+            pid: w.pid,
+            title: w.title.chars().take(200).collect(),
+            exe: w.exe.clone(),
+            w: w.rect.2 as u32,
+            h: w.rect.3 as u32,
+            min: w.minimized,
+            icon_len: icon.len() as u32,
+        });
+        data.extend_from_slice(&icon);
+        listed.push(w.hwnd);
+    }
+    app.lock().unwrap().listed = listed;
+    ch.send_msg(b'a', &serde_json::to_vec(&AppList { apps }).unwrap(), &data)
+}
+
+/// What the host does with a "Single app" session this round.
+enum AppStep {
+    /// Take a picture of this part of the desktop.
+    Show(Area),
+    /// Nothing to show now (the viewer is choosing, the window is coming back from minimized).
+    Wait,
+    /// The program is gone.
+    Closed,
+}
+
+/// One round of a "Single app" session: send the list when it is due, find the chosen window again (it may have
+/// moved or opened a menu), restore it when minimized, apply a resize the viewer has finished asking for, and
+/// work out the zone to show. `gone` = since when the window has been missing.
+fn app_step(ch: &RemoteChannel, ctl: &HostControl, gone: &mut Option<Instant>) -> AppStep {
+    let Some(ws) = ctl.apps.as_deref() else { return AppStep::Wait };
+    if std::mem::take(&mut ctl.app.lock().unwrap().send_list) {
+        let _ = send_app_list(ch, ws, &ctl.app);
+    }
+    let Some((hwnd, pid)) = ctl.app.lock().unwrap().chosen else { return AppStep::Wait };
+    let all = ws.windows(false);
+    let Some(me) = all.iter().find(|w| w.hwnd == hwnd && w.pid == pid && w.shown) else {
+        ctl.app.lock().unwrap().zone = None;
+        // (A program may swap its window for a moment: it is gone only after a second.)
+        return if gone.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) { AppStep::Closed } else { AppStep::Wait };
+    };
+    *gone = None;
+    if me.minimized {
+        ctl.app.lock().unwrap().zone = None;
+        ws.raise(hwnd);
+        return AppStep::Wait;
+    }
+    let resize = {
+        let mut a = ctl.app.lock().unwrap();
+        if a.resize.is_some_and(|(_, _, at)| at.elapsed() >= RESIZE_AFTER) { a.resize.take() } else { None }
+    };
+    if let Some((w, h, _)) = resize {
+        let (w, h) = resize_target(w, h, ctl.desktop);
+        ws.resize(hwnd, w, h);
+    }
+    let zone = app_zone(me.rect, &zone_windows(&all, hwnd, pid), ctl.desktop);
+    ctl.app.lock().unwrap().zone = zone;
+    zone.map_or(AppStep::Wait, AppStep::Show)
+}
+
 /// Run the host side until the viewer leaves or `ctl.stop` is set.
 ///
 /// `capture(area, max_width, buffer)` fills `buffer` with that part of the desktop (None = all)
@@ -1088,7 +1396,7 @@ fn send_audio(ch: &RemoteChannel, ctl: &HostControl, source: &audio::Source, end
 pub fn run_host(
     ch: RemoteChannel,
     ctl: HostControl,
-    mut capture: impl FnMut(Option<(i32, i32, i32, i32)>, u32, &mut Vec<u8>) -> Option<(u32, u32, Option<bool>)>,
+    mut capture: impl FnMut(Option<Area>, u32, &mut Vec<u8>) -> Option<(u32, u32, Option<bool>)>,
     inject: Arc<dyn Fn(&InputEvent) + Send + Sync>,
 ) -> String {
     let _awake = KeepAwake::new();
@@ -1109,6 +1417,7 @@ pub fn run_host(
                         if ctl.control.load(Ordering::Relaxed)
                             && let Ok(ev) = serde_json::from_slice::<InputEvent>(&json)
                             && let Some(mut ev) = sanitize(ev)
+                            && (!ctl.single_app || app_input_ok(&ctl, &ev))
                         {
                             if let InputEvent::Move { x, y } = &mut ev {
                                 (*x, *y) = to_desktop(*x, *y, ctl.area(), ctl.desktop);
@@ -1116,7 +1425,8 @@ pub fn run_host(
                             inject(&ev);
                         }
                     }
-                    Ok((b'S', json, _)) => {
+                    // (One program only: the viewer can't look at the monitors.)
+                    Ok((b'S', json, _)) if !ctl.single_app => {
                         if let Ok(sc) = serde_json::from_slice::<Screen>(&json) {
                             let ok = sc.index == -1 || usize::try_from(sc.index).is_ok_and(|i| i < ctl.monitors.len());
                             if ok {
@@ -1164,6 +1474,18 @@ pub fn run_host(
                             clip.receive(&json, &data);
                         }
                     }
+                    // "Single app": the list again, a window chosen (0 = back to the list), a resize.
+                    Ok((b'g', _, _)) if ctl.single_app => ctl.app.lock().unwrap().send_list = true,
+                    Ok((b'h', json, _)) if ctl.single_app => {
+                        if let Ok(p) = serde_json::from_slice::<AppPick>(&json) {
+                            choose_app(&ctl, p.hwnd);
+                        }
+                    }
+                    Ok((b'z', json, _)) if ctl.single_app => {
+                        if let Ok(z) = serde_json::from_slice::<AppSize>(&json) {
+                            ctl.app.lock().unwrap().resize = Some((z.w, z.h, Instant::now()));
+                        }
+                    }
                     Ok((b'B', _, _)) => {
                         *reason.lock().unwrap() = "The other computer ended the session.".into();
                         break;
@@ -1198,6 +1520,8 @@ pub fn run_host(
     let mut last_control = ctl.control.load(Ordering::Relaxed);
     let mut warning: Option<String> = None;
     let mut warning_checked = Instant::now() - Duration::from_secs(5);
+    let mut gone: Option<Instant> = None;
+    let mut app_closed = false;
     let mut enc = Encoders::default();
     // Adaptive rate: the share (percent) of the preset's H.264 bit rate / JPEG quality used now, since
     // when the queue towards the viewer has been quiet, and when the share last changed.
@@ -1237,7 +1561,24 @@ pub fn run_host(
         let waited = wait_start.elapsed();
         let mut sent_in = Duration::ZERO;
         let mut precise = false;
-        if let Some((w, h, hint)) = capture(ctl.area(), max_w, &mut cur)
+        // "Single app": the zone of the shared window (found again every picture), or nothing to show yet.
+        let mut area = None;
+        let mut idle = false;
+        if ctl.single_app {
+            match app_step(&ch, &ctl, &mut gone) {
+                AppStep::Show(zone) => area = Some(zone),
+                AppStep::Wait => idle = true,
+                AppStep::Closed => {
+                    app_closed = true;
+                    let _ = ch.send_msg(b'B', &serde_json::to_vec(&Reason { reason: APP_CLOSED.into() }).unwrap(), &[]);
+                    break;
+                }
+            }
+        } else {
+            area = ctl.area();
+        }
+        if !idle
+            && let Some((w, h, hint)) = capture(area, max_w, &mut cur)
             && cur.len() >= (w as usize) * (h as usize) * 4
         {
             precise = hint.is_some();
@@ -1338,7 +1679,7 @@ pub fn run_host(
             }
         }
         // No picture at all (e.g. the lock screen or a UAC prompt is showing): still say "I'm here".
-        if last_sent.elapsed() > Duration::from_secs(2) && prev_size != (0, 0) {
+        if last_sent.elapsed() > Duration::from_secs(2) && (prev_size != (0, 0) || ctl.single_app) {
             seq += 1;
             let head = FrameHead { seq, w: prev_size.0, h: prev_size.1, rects: Some(Vec::new()) };
             if ch.send_msg(b'F', &serde_json::to_vec(&head).unwrap(), &[]).is_err() {
@@ -1379,6 +1720,10 @@ pub fn run_host(
     ended.store(true, Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(100));
     ch.close();
+    if app_closed {
+        // (The viewer hanging up right after doesn't change why it ended.)
+        return APP_CLOSED.into();
+    }
     if stopped {
         // (The viewer hanging up right after doesn't change why it ended.)
         return "You stopped sharing your screen.".into();
@@ -1421,6 +1766,8 @@ pub struct Canvas {
     pub host_clip: bool,
     /// Opens this device's clipboard for sharing (None = it isn't shared).
     pub clipboard: Option<ClipboardMaker>,
+    /// This session is "Single app" (the request said so): a host that can't share one program is left at once.
+    pub app: bool,
     /// The window's wish: the clipboards are shared right now (the switch is on and the PC is controlled).
     pub clip_on: bool,
     /// Bytes of screen pictures received so far (the window turns this into Mbit/s).
@@ -1600,7 +1947,10 @@ fn decode_pyro(decoder: &mut Option<(crate::pyrowave::PyroDecoder, (u32, u32))>,
 /// What the viewer hears from the host.
 #[derive(Debug)]
 pub enum ViewerEvent {
-    Accepted { control: bool, screen_w: u32, screen_h: u32, monitors: Vec<Monitor>, screen: i32 },
+    /// `apps`: the host can share one program ("Single app").
+    Accepted { control: bool, screen_w: u32, screen_h: u32, monitors: Vec<Monitor>, screen: i32, apps: bool },
+    /// "Single app": the windows of the other PC that can be shared, each with its icon (PNG).
+    Apps(Vec<(AppItem, Option<Vec<u8>>)>),
     Denied(String),
     /// The canvas was updated.
     Frame { seq: u64 },
@@ -1634,6 +1984,12 @@ pub fn run_viewer(ch: RemoteChannel, canvas: Arc<std::sync::Mutex<Canvas>>, mut 
         match ch.recv_msg() {
             Ok((b'A', json, _)) => {
                 if let Ok(a) = serde_json::from_slice::<Accepted>(&json) {
+                    // A host that doesn't know "Single app" would share the whole screen: leave before a picture is taken.
+                    if canvas.lock().unwrap().app && !a.apps {
+                        on_event(ViewerEvent::Accepted { control: false, screen_w: 0, screen_h: 0, monitors: Vec::new(), screen: -1, apps: false });
+                        on_event(ViewerEvent::Ended(APP_NEEDS_UPDATE.into()));
+                        break;
+                    }
                     live = true;
                     let (listen, open_clipboard) = {
                         let mut c = canvas.lock().unwrap();
@@ -1672,7 +2028,13 @@ pub fn run_viewer(ch: RemoteChannel, canvas: Arc<std::sync::Mutex<Canvas>>, mut 
                         screen_h: a.screen_h,
                         monitors: a.monitors,
                         screen: a.screen,
+                        apps: a.apps,
                     });
+                }
+            }
+            Ok((b'a', json, data)) => {
+                if let Some(list) = parse_apps(&json, &data) {
+                    on_event(ViewerEvent::Apps(list));
                 }
             }
             Ok((b'X', json, _)) => {
@@ -1839,6 +2201,21 @@ pub fn send_listen(ch: &RemoteChannel, on: bool) -> io::Result<()> {
 /// Viewer: choose the codec for this session (the host follows when it can).
 pub fn send_codec_choice(ch: &RemoteChannel, choice: CodecChoice) -> io::Result<()> {
     ch.send_msg(b'U', &serde_json::to_vec(&CodecPick { codec: choice.key().into() }).unwrap(), &[])
+}
+
+/// Viewer ("Single app"): ask for the list of windows again.
+pub fn send_app_list_request(ch: &RemoteChannel) -> io::Result<()> {
+    ch.send_msg(b'g', b"{}", &[])
+}
+
+/// Viewer ("Single app"): share this window of the last list (0 = back to the list).
+pub fn send_app_pick(ch: &RemoteChannel, hwnd: u64) -> io::Result<()> {
+    ch.send_msg(b'h', &serde_json::to_vec(&AppPick { hwnd }).unwrap(), &[])
+}
+
+/// Viewer ("Single app"): make the shared window this big (pixels).
+pub fn send_app_size(ch: &RemoteChannel, w: u32, h: u32) -> io::Result<()> {
+    ch.send_msg(b'z', &serde_json::to_vec(&AppSize { w, h }).unwrap(), &[])
 }
 
 /// Viewer: leave the session.
@@ -2093,7 +2470,7 @@ mod tests {
         let code = crate::totp::totp_at(&secret, now);
         // What a viewer sends, as the host reads it (also an old v1.0.x one without `codecs`).
         let sent = |pw: Option<&str>, code: Option<&str>| {
-            let r = RemoteRequest { control: true, password: pw.map(Into::into), code: code.map(Into::into), v: STREAM_VERSION, codecs: vec!["h264".into()], clip: true };
+            let r = RemoteRequest { control: true, password: pw.map(Into::into), code: code.map(Into::into), v: STREAM_VERSION, codecs: vec!["h264".into()], clip: true, app: false };
             RemoteRequest::parse(&r.encode())
         };
         let old = |pw: &str, code: &str| {
@@ -2267,11 +2644,13 @@ mod tests {
         assert!(a.codecs.is_empty());
         // A host with no extra formats sends exactly what it sent before.
         let json =
-            serde_json::to_string(&Accepted { control: true, screen_w: 1, screen_h: 2, monitors: Vec::new(), screen: -1, codecs: Vec::new(), audio: false, clip: false })
+            serde_json::to_string(&Accepted { control: true, screen_w: 1, screen_h: 2, monitors: Vec::new(), screen: -1, codecs: Vec::new(), audio: false, clip: false, apps: false })
                 .unwrap();
-        assert!(!json.contains("codecs") && !json.contains("audio") && !json.contains("clip"), "{json}");
+        assert!(!json.contains("codecs") && !json.contains("audio") && !json.contains("clip") && !json.contains("apps"), "{json}");
         assert!(!a.audio && !a.clip, "an older host offers neither sound nor clipboard");
-        assert!(!RemoteRequest::default().encode().contains("clip"), "an older host gets the request it knew");
+        assert!(!a.apps, "an older host can't share one program");
+        let plain = RemoteRequest::default().encode();
+        assert!(!plain.contains("clip") && !plain.contains("app"), "an older host gets the request it knew: {plain}");
     }
 
     #[test]
@@ -2294,11 +2673,119 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        let r = RemoteRequest { control: true, password: Some("pw".into()), code: Some("123456".into()), v: STREAM_VERSION, codecs: vec!["h264".into()], clip: true };
+        let r = RemoteRequest { control: true, password: Some("pw".into()), code: Some("123456".into()), v: STREAM_VERSION, codecs: vec!["h264".into()], clip: true, app: true };
         assert_eq!(RemoteRequest::parse(&r.encode()), r);
         assert_eq!(RemoteRequest::parse("nonsense"), RemoteRequest::default());
         let ev = InputEvent::Key { vk: 0x41, ctrl: true, shift: false, alt: false, win: false };
         let json = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<InputEvent>(&json).unwrap(), ev);
+    }
+
+    fn win(hwnd: u64, pid: u32, title: &str, rect: Area) -> WinInfo {
+        WinInfo { hwnd, pid, title: title.into(), rect, shown: true, ..Default::default() }
+    }
+
+    #[test]
+    fn only_a_programs_own_visible_windows_are_offered() {
+        let own = 7;
+        let mut tool = win(3, 20, "palette", (0, 0, 50, 50));
+        tool.tool = true;
+        let mut owned = win(4, 20, "dialog", (0, 0, 50, 50));
+        owned.owner = 2;
+        let mut hidden = win(5, 21, "cloaked", (0, 0, 50, 50));
+        hidden.shown = false;
+        let mut desktop = win(6, 22, "Program Manager", (0, 0, 1920, 1080));
+        desktop.class = "Progman".into();
+        let all = vec![
+            win(1, 20, "Notepad", (10, 10, 800, 600)),
+            win(2, 20, "  ", (0, 0, 100, 100)),
+            tool,
+            owned,
+            hidden,
+            desktop,
+            win(8, own, "LAN Command Chat", (0, 0, 900, 700)),
+            win(9, 30, "Nothing to see", (0, 0, 0, 0)),
+            win(10, 31, "Calculator", (50, 50, 300, 400)),
+        ];
+        let got: Vec<u64> = app_candidates(&all, own).iter().map(|w| w.hwnd).collect();
+        assert_eq!(got, vec![1, 10], "no tool windows, dialogs, hidden ones, untitled ones, Windows' desktop or this program");
+    }
+
+    #[test]
+    fn only_the_shared_windows_dialogs_and_popups_belong_to_its_zone() {
+        // (A window's rectangle starts at its own number, so the answer tells which windows it is.)
+        let w = |hwnd: u64, pid: u32| WinInfo { hwnd, pid, shown: true, rect: (hwnd as i32, 0, 10, 10), ..Default::default() };
+        let owned_by = |hwnd, pid, owner| WinInfo { owner, ..w(hwnd, pid) };
+        let popup = |hwnd, pid| WinInfo { popup: true, ..w(hwnd, pid) };
+        let classed = |hwnd, class: &str| WinInfo { class: class.into(), ..w(hwnd, 20) };
+        let all = vec![
+            w(1, 20),                                          // the shared window
+            owned_by(2, 20, 1),                                // its dialog
+            owned_by(3, 20, 2),                                // the dialog's own dialog
+            popup(4, 20),                                      // a menu or a tooltip (by style)
+            classed(5, "tooltips_class32"),                    // by class
+            classed(6, "#32768"),
+            w(7, 20),                                          // a second main window of the same program
+            owned_by(8, 20, 7),                                // a dialog of that one
+            popup(9, 21),                                      // another program's popup
+            WinInfo { minimized: true, ..owned_by(10, 20, 1) }, // not on screen
+            owned_by(11, 20, 12),                              // two windows that own each other
+            owned_by(12, 20, 11),
+        ];
+        let seen = |hwnd, pid| zone_windows(&all, hwnd, pid).iter().map(|r| r.0).collect::<Vec<_>>();
+        assert_eq!(seen(1, 20), vec![2, 3, 4, 5, 6], "dialogs (also of a dialog), popups, menus and tooltips; no second main window");
+        assert_eq!(seen(7, 20), vec![4, 5, 6, 8], "the second window has its own dialog, and the popups are anybody's of that program");
+        assert_eq!(seen(1, 99), Vec::<i32>::new(), "no windows of a program that has none");
+    }
+
+    #[test]
+    fn the_zone_is_the_window_and_its_programs_menus_inside_the_desktop_with_even_sides() {
+        let desktop = (0, 0, 1920, 1080);
+        let main = (100, 100, 801, 601); // odd sides: video wants even
+        assert_eq!(app_zone(main, &[], desktop), Some((100, 100, 800, 600)));
+        // A menu hanging out of the bottom edge and a tooltip a few pixels beside it join the zone; a window far away doesn't.
+        let menu = (150, 650, 200, 300);
+        assert_eq!(app_zone(main, &[menu], desktop), Some((100, 100, 800, 850)));
+        assert_eq!(app_zone(main, &[(906, 120, 100, 100)], desktop), Some((100, 100, 906, 600)));
+        assert_eq!(app_zone(main, &[(1500, 900, 100, 100), (0, 0, 0, 0)], desktop), Some((100, 100, 800, 600)));
+        // Cut at the desktop's edge; nothing on the desktop = nothing to share.
+        assert_eq!(app_zone((-100, -50, 400, 300), &[], desktop), Some((0, 0, 300, 250)));
+        assert_eq!(app_zone((2000, 0, 400, 300), &[], desktop), None);
+        assert_eq!(app_zone((10, 10, 1, 1), &[], desktop), None);
+        assert_eq!(app_zone(main, &[], (0, 0, 0, 0)), None, "no desktop known");
+    }
+
+    #[test]
+    fn positions_in_the_window_picture_become_desktop_positions_and_stay_in_the_zone() {
+        let desktop = (0, 0, 1920, 1080);
+        let zone = (100, 200, 400, 300);
+        let (x, y) = to_desktop(0.5, 0.5, Some(zone), desktop);
+        assert!((x - 300.0 / 1920.0).abs() < 1e-6 && (y - 350.0 / 1080.0).abs() < 1e-6, "{x} {y}");
+        // A position outside the picture is brought to its edge first, so it can't reach anything else on the desktop.
+        let Some(InputEvent::Move { x, y }) = sanitize(InputEvent::Move { x: 3.0, y: -2.0 }) else { panic!() };
+        let (x, y) = to_desktop(x, y, Some(zone), desktop);
+        assert!((x - 500.0 / 1920.0).abs() < 1e-6 && (y - 200.0 / 1080.0).abs() < 1e-6, "{x} {y}");
+    }
+
+    #[test]
+    fn a_resize_asked_by_the_viewer_stays_between_a_small_window_and_the_desktop() {
+        assert_eq!(resize_target(800, 600, (0, 0, 1920, 1080)), (800, 600));
+        assert_eq!(resize_target(10, 99_999, (0, 0, 1920, 1080)), (MIN_SIDE, 1080));
+        assert_eq!(resize_target(5_000, 5, (0, -200, 4480, 1440)), (4480, MIN_SIDE));
+        assert_eq!(resize_target(800, 600, (0, 0, 0, 0)), (800, 600), "no desktop known");
+    }
+
+    #[test]
+    fn the_window_list_carries_its_icons_and_a_bad_one_is_refused() {
+        let item = |hwnd, icon_len| AppItem { hwnd, pid: 1, title: "t".repeat(300), exe: "a.exe".into(), w: 1, h: 2, min: false, icon_len };
+        let json = serde_json::to_vec(&AppList { apps: vec![item(1, 3), item(2, 0), item(3, 2)] }).unwrap();
+        let got = parse_apps(&json, &[1, 2, 3, 9, 9]).unwrap();
+        let seen: Vec<_> = got.iter().map(|(i, icon)| (i.hwnd, icon.clone())).collect();
+        assert_eq!(seen, vec![(1, Some(vec![1, 2, 3])), (2, None), (3, Some(vec![9, 9]))]);
+        assert_eq!(got[0].0.title.chars().count(), 200, "long titles are cut");
+        assert!(parse_apps(&json, &[1, 2, 3]).is_none(), "the icons don't add up");
+        let big = serde_json::to_vec(&AppList { apps: vec![item(1, APP_ICON_MAX as u32 + 1)] }).unwrap();
+        assert!(parse_apps(&big, &vec![0; APP_ICON_MAX + 1]).is_none(), "an icon that big is refused");
+        assert!(parse_apps(b"nonsense", &[]).is_none());
     }
 }

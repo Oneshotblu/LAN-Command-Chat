@@ -1,6 +1,6 @@
 [package]
 name = "lan_command_chat"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 description = "LAN Command Chat - fast, encrypted, local-network chat for commands, code and screenshots"
 license = "MIT"
@@ -62,10 +62,17 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_Media_MediaFoundation",
+    # The sound of one app only: WASAPI loopback per process (src/audio.rs).
+    "Win32_Media_Audio",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_Security",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # Is a window hidden by Windows (cloaked), and its visible frame: the "Single app" window list (src/platform.rs).
+    "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",

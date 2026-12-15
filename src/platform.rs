@@ -389,10 +389,10 @@ pub struct ScreenGrabber {
     base: Vec<u8>,
     #[cfg(windows)]
     last_cursor: (i32, i32, usize),
-    /// DXGI has handed over a real picture (the first frame after opening is empty).
+    /// What `base` shows: the area of the desktop and the size it was scaled to (None = nothing yet).
     #[cfg(windows)]
-    dxgi_primed: bool,
-    /// Use DXGI Desktop Duplication when sharing one monitor (on by default).
+    dxgi_shows: Option<((i32, i32, i32, i32), (i32, i32))>,
+    /// Use DXGI Desktop Duplication when sharing one monitor, or a part of one (on by default).
     pub use_dxgi: bool,
     /// Let Windows scale while copying (StretchBlt) instead of copying at full size and scaling
     /// on the processor. The processor way is faster on most PCs; kept for comparison.
@@ -423,7 +423,7 @@ impl ScreenGrabber {
             #[cfg(windows)]
             last_cursor: (i32::MIN, i32::MIN, 0),
             #[cfg(windows)]
-            dxgi_primed: false,
+            dxgi_shows: None,
             use_dxgi: true,
             gdi_scaling: false,
             capture_layered: false,
@@ -449,7 +449,7 @@ impl ScreenGrabber {
             {
                 match self.grab_dxgi(a, max_w, out) {
                     Ok(Some(r)) => return Some(r),
-                    // No picture from the graphics card yet: GDI for this one, DXGI stays ready.
+                    // No picture from the graphics card yet, or the area is on two monitors: GDI for this one, DXGI stays ready.
                     Ok(None) => {}
                     // Not available now (UAC prompt, lock screen, rotated monitor…): GDI for a while.
                     Err(()) => {
@@ -466,45 +466,48 @@ impl ScreenGrabber {
         }
     }
 
+    /// The area (all of one monitor, or a part of it) from the graphics card. `Ok(None)` = not now: no picture
+    /// has come yet, or the area is on more than one monitor (GDI does it then).
     #[cfg(windows)]
     fn grab_dxgi(&mut self, area: (i32, i32, i32, i32), max_w: u32, out: &mut Vec<u8>) -> Result<Option<(u32, u32, Option<bool>)>, ()> {
         let (x, y, w, h) = area;
-        if self.dxgi.as_ref().is_none_or(|d| d.rect != area) {
+        let holds = |m: (i32, i32, i32, i32)| x >= m.0 && y >= m.1 && x + w <= m.0 + m.2 && y + h <= m.1 + m.3;
+        if !self.dxgi.as_ref().is_some_and(|d| holds(d.rect)) {
+            let Some(monitor) = monitors().into_iter().map(|m| (m.x, m.y, m.w, m.h)).find(|&m| holds(m)) else { return Ok(None) };
             self.dxgi = None;
-            self.dxgi = Some(dxgi::Dupl::open(area).ok_or(())?);
-            self.base.clear();
-            self.dxgi_primed = false;
+            self.dxgi = Some(dxgi::Dupl::open(monitor).ok_or(())?);
+            self.dxgi_shows = None;
         }
         let max_w = (max_w.max(64) as i32).min(w);
         let (tw, th) = if w > max_w { (max_w, ((h as i64 * max_w as i64) / w as i64).max(1) as i32) } else { (w, h) };
         let len = (tw as usize) * (th as usize) * 4;
         if self.base.len() != len {
-            // New size (another quality): wait for a fresh picture at that size.
             self.base = vec![0; len];
-            self.dxgi_primed = false;
         }
-        let first = !self.dxgi_primed;
+        // `base` has to be made again when the area moved or the picture changed size (another quality).
+        let redo = self.dxgi_shows != Some((area, (tw, th)));
         let base = &mut self.base;
         let d = self.dxgi.as_mut().ok_or(())?;
-        // A short wait while there's no picture yet, then just a look.
-        let picture_changed = d
-            .next(if first { 30 } else { 0 }, |pixels, pitch, hdr| {
-                if let Some(lut) = hdr {
-                    // HDR monitor: 16-bit linear light → 8-bit sRGB, scaled in the same pass.
-                    downscale_f16_strided(pixels, w as u32, h as u32, pitch, lut, base, tw as u32, th as u32);
-                } else if (tw, th) == (w, h) {
-                    for row in 0..th as usize {
-                        let s = &pixels[row * pitch..row * pitch + tw as usize * 4];
-                        base[row * tw as usize * 4..(row + 1) * tw as usize * 4].copy_from_slice(s);
-                    }
-                } else {
-                    downscale_bgra_strided(pixels, w as u32, h as u32, pitch, base, tw as u32, th as u32);
+        let crop = (x - d.rect.0, y - d.rect.1, w, h);
+        // A short wait while there's no picture at all yet, then just a look.
+        let wait = if d.has_picture() { 0 } else { 30 };
+        let Some(fresh) = d.next(wait, crop, redo, |pixels, pitch, hdr| {
+            if let Some(lut) = hdr {
+                // HDR monitor: 16-bit linear light → 8-bit sRGB, scaled in the same pass.
+                downscale_f16_strided(pixels, w as u32, h as u32, pitch, lut, base, tw as u32, th as u32);
+            } else if (tw, th) == (w, h) {
+                for row in 0..th as usize {
+                    let s = &pixels[row * pitch..row * pitch + tw as usize * 4];
+                    base[row * tw as usize * 4..(row + 1) * tw as usize * 4].copy_from_slice(s);
                 }
-            })?;
-        if first && !picture_changed {
+            } else {
+                downscale_bgra_strided(pixels, w as u32, h as u32, pitch, base, tw as u32, th as u32);
+            }
+        })?
+        else {
             return Ok(None); // no picture yet: GDI does this one
-        }
-        self.dxgi_primed = true;
+        };
+        self.dxgi_shows = Some((area, (tw, th)));
         // The pointer isn't part of the duplicated picture: draw it (with its real shape) on a copy.
         let cursor = cursor_state();
         let cursor_moved = cursor != self.last_cursor;
@@ -524,7 +527,7 @@ impl ScreenGrabber {
             out.resize(len, 0);
             out.copy_from_slice(s.pixels());
         }
-        Ok(Some((tw as u32, th as u32, Some(first || picture_changed || cursor_moved))))
+        Ok(Some((tw as u32, th as u32, Some(redo || fresh || cursor_moved))))
     }
 
     /// Like [`ScreenGrabber::grab`], for one area of the desktop (a monitor) in virtual-desktop
@@ -914,12 +917,17 @@ mod dxgi {
     }
 
     pub struct Dupl {
+        /// The monitor, on the desktop (x, y, w, h).
         pub rect: (i32, i32, i32, i32),
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         dup: IDXGIOutputDuplication,
-        /// CPU-readable copy, made to match the first picture.
+        /// The newest whole picture of the monitor, kept on the graphics card: any part of it can be taken
+        /// at any time, also when nothing new has been drawn (None = no picture has come yet).
+        latest: Option<ID3D11Texture2D>,
+        /// CPU-readable copy of the part asked for, and its size.
         staging: Option<ID3D11Texture2D>,
+        staging_size: (i32, i32),
         /// HDR monitors hand over 16-bit float pictures: the conversion table (None = 8-bit BGRA).
         hdr_lut: Option<Vec<u8>>,
         /// The monitor's GDI name (\\.\DISPLAY1), to find its SDR brightness.
@@ -995,17 +1003,24 @@ mod dxgi {
                         if std::env::var("LANCC_DXGI_DEBUG").is_ok() {
                             eprintln!("mode {:?} {}x{}", dd.ModeDesc.Format, dd.ModeDesc.Width, dd.ModeDesc.Height);
                         }
-                        return Some(Dupl { rect, device, context, dup, staging: None, hdr_lut: None, device_name: desc.DeviceName });
+                        return Some(Dupl { rect, device, context, dup, latest: None, staging: None, staging_size: (0, 0), hdr_lut: None, device_name: desc.DeviceName });
                     }
                 }
                 None
             }
         }
 
-        /// Wait up to `wait_ms` for a new picture. If there is one, `f` gets its pixels (BGRA,
-        /// rows `pitch` bytes apart) and the result is true; false = nothing new. Err = the
-        /// duplication was lost (desktop switch, resolution change): open it again.
-        pub fn next(&mut self, wait_ms: u32, f: impl FnOnce(&[u8], usize, Option<&[u8]>)) -> Result<bool, ()> {
+        /// A picture has come, so a part of it can be taken.
+        pub fn has_picture(&self) -> bool {
+            self.latest.is_some()
+        }
+
+        /// Wait up to `wait_ms` for a new picture of the monitor. When one comes, or `redo` says the part wanted
+        /// changed, `f` gets that part (`crop`: x, y, w, h inside the monitor) of the newest picture: BGRA, or
+        /// 16-bit float on HDR monitors, rows `pitch` bytes apart. Ok(None) = no picture has come yet;
+        /// Ok(Some(true)) = a new picture came. Err = the duplication was lost (desktop switch, resolution
+        /// change): open it again.
+        pub fn next(&mut self, wait_ms: u32, crop: (i32, i32, i32, i32), redo: bool, f: impl FnOnce(&[u8], usize, Option<&[u8]>)) -> Result<Option<bool>, ()> {
             unsafe {
                 let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource: Option<IDXGIResource> = None;
@@ -1013,69 +1028,95 @@ mod dxgi {
                 if std::env::var("LANCC_DXGI_DEBUG").is_ok() {
                     eprintln!("acquire({wait_ms}) -> {:?} present={} frames={}", got.as_ref().err().map(|e| e.code()), info.LastPresentTime, info.AccumulatedFrames);
                 }
+                let mut fresh = false;
                 match got {
-                    Ok(()) => {}
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
+                    Ok(()) => {
+                        // (No new picture when only the pointer moved, or in the empty first frame after opening.)
+                        let kept = if info.LastPresentTime == 0 { Ok(false) } else { self.keep(resource.as_ref()) };
+                        let _ = self.dup.ReleaseFrame();
+                        fresh = kept?;
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
                     Err(_) => return Err(()),
                 }
-                let result = (|| -> Result<bool, ()> {
-                    // No new picture (only the pointer moved, or the empty first frame after opening).
-                    if info.LastPresentTime == 0 {
-                        return Ok(false);
+                if self.latest.is_none() {
+                    return Ok(None);
+                }
+                if fresh || redo {
+                    self.read(crop, f)?;
+                }
+                Ok(Some(fresh))
+            }
+        }
+
+        /// Keep a new picture of the monitor as the newest.
+        unsafe fn keep(&mut self, resource: Option<&IDXGIResource>) -> Result<bool, ()> {
+            unsafe {
+                let tex: ID3D11Texture2D = resource.ok_or(())?.cast().map_err(|_| ())?;
+                if self.latest.is_none() {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    tex.GetDesc(&mut desc);
+                    if std::env::var("LANCC_DXGI_DEBUG").is_ok() {
+                        eprintln!("picture {:?} {}x{}", desc.Format, desc.Width, desc.Height);
                     }
-                    let tex: ID3D11Texture2D = resource.as_ref().ok_or(())?.cast().map_err(|_| ())?;
-                    if self.staging.is_none() {
-                        let mut desc = D3D11_TEXTURE2D_DESC::default();
-                        tex.GetDesc(&mut desc);
+                    // 8-bit BGRA, or 16-bit float on HDR monitors; the expected size (else GDI).
+                    if (desc.Width as i32, desc.Height as i32) != (self.rect.2, self.rect.3) {
+                        return Err(());
+                    }
+                    if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        let white = super::sdr_white_level(&self.device_name).unwrap_or(2.5);
                         if std::env::var("LANCC_DXGI_DEBUG").is_ok() {
-                            eprintln!("picture {:?} {}x{}", desc.Format, desc.Width, desc.Height);
+                            eprintln!("HDR monitor, SDR white level {white}");
                         }
-                        // 8-bit BGRA, or 16-bit float on HDR monitors; the expected size (else GDI).
-                        if (desc.Width as i32, desc.Height as i32) != (self.rect.2, self.rect.3) {
-                            return Err(());
-                        }
-                        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                            let white = super::sdr_white_level(&self.device_name).unwrap_or(2.5);
-                            if std::env::var("LANCC_DXGI_DEBUG").is_ok() {
-                                eprintln!("HDR monitor, SDR white level {white}");
-                            }
-                            self.hdr_lut = Some(super::hdr_lut(white));
-                        } else if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-                            return Err(());
-                        }
-                        let staging_desc = D3D11_TEXTURE2D_DESC {
-                            Width: desc.Width,
-                            Height: desc.Height,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: desc.Format,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        };
-                        let mut staging = None;
-                        self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).map_err(|e| { dbg_err("staging", e); })?;
-                        self.staging = staging;
+                        self.hdr_lut = Some(super::hdr_lut(white));
+                    } else if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                        return Err(());
                     }
-                    let staging = self.staging.as_ref().ok_or(())?;
-                    self.context.CopyResource(staging, &tex);
-                    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(|_| ())?;
-                    let pitch = map.RowPitch as usize;
-                    let h = self.rect.3.max(0) as usize;
-                    let w = self.rect.2.max(0) as usize;
-                    let bpp = if self.hdr_lut.is_some() { 8 } else { 4 };
-                    if !map.pData.is_null() && pitch >= w * bpp && h > 0 {
-                        let pixels = std::slice::from_raw_parts(map.pData as *const u8, pitch * (h - 1) + w * bpp);
-                        f(pixels, pitch, self.hdr_lut.as_deref());
-                    }
-                    self.context.Unmap(staging, 0);
-                    Ok(true)
-                })();
-                let _ = self.dup.ReleaseFrame();
-                result
+                    let copy = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_DEFAULT, BindFlags: 0, CPUAccessFlags: 0, MiscFlags: 0, ..desc };
+                    let mut latest = None;
+                    self.device.CreateTexture2D(&copy, None, Some(&mut latest)).map_err(|e| { dbg_err("latest", e); })?;
+                    self.latest = latest;
+                }
+                self.context.CopyResource(self.latest.as_ref().ok_or(())?, &tex);
+                Ok(true)
+            }
+        }
+
+        /// Give `f` the part `crop` of the newest picture.
+        unsafe fn read(&mut self, (x, y, w, h): (i32, i32, i32, i32), f: impl FnOnce(&[u8], usize, Option<&[u8]>)) -> Result<(), ()> {
+            unsafe {
+                if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > self.rect.2 || y + h > self.rect.3 {
+                    return Err(());
+                }
+                let latest = self.latest.as_ref().ok_or(())?;
+                if self.staging.is_none() || self.staging_size != (w, h) {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    latest.GetDesc(&mut desc);
+                    let staging_desc = D3D11_TEXTURE2D_DESC {
+                        Width: w as u32,
+                        Height: h as u32,
+                        Usage: D3D11_USAGE_STAGING,
+                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                        ..desc
+                    };
+                    let mut staging = None;
+                    self.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).map_err(|e| { dbg_err("staging", e); })?;
+                    (self.staging, self.staging_size) = (staging, (w, h));
+                }
+                let staging = self.staging.as_ref().ok_or(())?;
+                let part = D3D11_BOX { left: x as u32, top: y as u32, front: 0, right: (x + w) as u32, bottom: (y + h) as u32, back: 1 };
+                self.context.CopySubresourceRegion(staging, 0, 0, 0, 0, latest, 0, Some(&part));
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).map_err(|_| ())?;
+                let pitch = map.RowPitch as usize;
+                let bpp = if self.hdr_lut.is_some() { 8 } else { 4 };
+                let (w, h) = (w as usize, h as usize);
+                if !map.pData.is_null() && pitch >= w * bpp {
+                    let pixels = std::slice::from_raw_parts(map.pData as *const u8, pitch * (h - 1) + w * bpp);
+                    f(pixels, pitch, self.hdr_lut.as_deref());
+                }
+                self.context.Unmap(staging, 0);
+                Ok(())
             }
         }
     }
@@ -1224,6 +1265,282 @@ unsafe fn foreground_elevated() -> bool {
     }
 }
 
+// ------------------------------------------------------------ windows of this PC ("Single app")
+
+/// One top-level window of this PC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WinInfo {
+    /// The window handle (HWND) as a number.
+    pub hwnd: u64,
+    /// The window that owns this one (0 = none): dialogs and menus have one.
+    pub owner: u64,
+    pub pid: u32,
+    /// On screen: visible and not hidden by Windows (cloaked, e.g. a suspended Store app).
+    pub shown: bool,
+    pub minimized: bool,
+    /// A tool window (palette, tooltip) rather than a program's main window.
+    pub tool: bool,
+    /// A popup window (`WS_POPUP`): menus, tooltips, dialogs.
+    pub popup: bool,
+    /// Where it is on the virtual desktop (x, y, width, height): the visible frame, without the invisible resize borders.
+    pub rect: (i32, i32, i32, i32),
+    /// Title, window class and program file name: filled only when asked for (they cost more to read).
+    pub title: String,
+    pub class: String,
+    pub exe: String,
+}
+
+/// What "Single app" needs from the windows of the shared PC. The real one is [`SystemWindows`];
+/// the tests put a fake in its place.
+pub trait WindowSystem: Send + Sync {
+    /// Every top-level window, front to back; `details` also reads title, class and program.
+    fn windows(&self, details: bool) -> Vec<WinInfo>;
+    /// The window's icon as a 32x32 PNG.
+    fn icon(&self, hwnd: u64) -> Option<Vec<u8>>;
+    /// Restore the window when it is minimized and bring it to the front.
+    fn raise(&self, hwnd: u64);
+    /// The program (process id) of the window in front.
+    fn foreground_pid(&self) -> u32;
+    /// Give the window this visible size (pixels), when it is a normal, resizable, not maximized window.
+    fn resize(&self, hwnd: u64, w: u32, h: u32);
+}
+
+/// The windows of this Windows PC (nothing anywhere else).
+pub struct SystemWindows;
+
+#[cfg(windows)]
+impl WindowSystem for SystemWindows {
+    fn windows(&self, details: bool) -> Vec<WinInfo> {
+        winlist::list(details)
+    }
+    fn icon(&self, hwnd: u64) -> Option<Vec<u8>> {
+        winlist::icon(hwnd)
+    }
+    fn raise(&self, hwnd: u64) {
+        winlist::raise(hwnd)
+    }
+    fn foreground_pid(&self) -> u32 {
+        winlist::foreground_pid()
+    }
+    fn resize(&self, hwnd: u64, w: u32, h: u32) {
+        winlist::resize(hwnd, w, h)
+    }
+}
+
+#[cfg(not(windows))]
+impl WindowSystem for SystemWindows {
+    fn windows(&self, _details: bool) -> Vec<WinInfo> {
+        Vec::new()
+    }
+    fn icon(&self, _hwnd: u64) -> Option<Vec<u8>> {
+        None
+    }
+    fn raise(&self, _hwnd: u64) {}
+    fn foreground_pid(&self) -> u32 {
+        0
+    }
+    fn resize(&self, _hwnd: u64, _w: u32, _h: u32) {}
+}
+
+#[cfg(windows)]
+mod winlist {
+    use std::collections::HashMap;
+    use std::ptr::null_mut;
+
+    use image::{ExtendedColorType, ImageEncoder, codecs::png};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::{GdiFlush, GetDC, ReleaseDC};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, VK_MENU, keybd_event};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use super::WinInfo;
+
+    /// The biggest icon sent (the picture is 32x32 pixels).
+    const ICON: i32 = 32;
+
+    unsafe fn text_of(len: i32, read: impl Fn(*mut u16, i32) -> i32) -> String {
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = read(buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..got.clamp(0, len) as usize])
+    }
+
+    /// The program's file name (notepad.exe); empty when Windows won't say.
+    unsafe fn exe_of(pid: u32) -> String {
+        unsafe {
+            let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if p.is_null() {
+                return String::new();
+            }
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(p, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(p);
+            if ok == 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..len as usize]).rsplit(['\\', '/']).next().unwrap_or_default().to_string()
+        }
+    }
+
+    unsafe fn info(h: HWND, details: bool, exes: &mut HashMap<u32, String>) -> WinInfo {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, &mut pid);
+            let mut w = WinInfo { hwnd: h as usize as u64, pid, ..Default::default() };
+            if IsWindowVisible(h) == 0 {
+                return w;
+            }
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, 4);
+            if cloaked != 0 {
+                return w;
+            }
+            w.shown = true;
+            w.owner = GetWindow(h, GW_OWNER) as usize as u64;
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+            w.tool = ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0;
+            w.popup = GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_POPUP != 0;
+            w.minimized = IsIconic(h) != 0;
+            let mut r: RECT = std::mem::zeroed();
+            if w.minimized {
+                // (Its rectangle is far off screen: say where it will come back.)
+                let mut p: WINDOWPLACEMENT = std::mem::zeroed();
+                p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                GetWindowPlacement(h, &mut p);
+                r = p.rcNormalPosition;
+            } else if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut r as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) != 0 {
+                GetWindowRect(h, &mut r);
+            }
+            w.rect = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+            if details {
+                w.title = text_of(GetWindowTextLengthW(h), |p, n| GetWindowTextW(h, p, n));
+                w.class = text_of(256, |p, n| GetClassNameW(h, p, n));
+                w.exe = exes.entry(pid).or_insert_with(|| exe_of(pid)).clone();
+            }
+            w
+        }
+    }
+
+    unsafe extern "system" fn each(h: HWND, data: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            let (v, details, exes) = &mut *(data as *mut (Vec<WinInfo>, bool, HashMap<u32, String>));
+            v.push(info(h, *details, exes));
+        }
+        1
+    }
+
+    pub fn list(details: bool) -> Vec<WinInfo> {
+        let mut state: (Vec<WinInfo>, bool, HashMap<u32, String>) = (Vec::new(), details, HashMap::new());
+        // SAFETY: `state` outlives the call, and the callback runs on this thread.
+        unsafe {
+            EnumWindows(Some(each), &mut state as *mut _ as LPARAM);
+        }
+        state.0
+    }
+
+    /// The window's icon as a 32x32 PNG. GDI doesn't say which pixels are see-through, so the icon is
+    /// drawn on black and on white: the difference between the two is the opacity.
+    pub fn icon(hwnd: u64) -> Option<Vec<u8>> {
+        // SAFETY: plain Windows calls on a handle that may be stale (then they fail).
+        unsafe {
+            let h = hwnd as usize as HWND;
+            let mut icon = 0usize;
+            for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+                SendMessageTimeoutW(h, WM_GETICON, kind as usize, 0, SMTO_ABORTIFHUNG, 100, &mut icon);
+                if icon != 0 {
+                    break;
+                }
+            }
+            for index in [GCLP_HICON, GCLP_HICONSM] {
+                if icon == 0 {
+                    icon = GetClassLongPtrW(h, index);
+                }
+            }
+            if icon == 0 {
+                return None;
+            }
+            let screen = GetDC(null_mut());
+            let mut slot = None;
+            let ok = super::grab::ensure_small(&mut slot, screen, ICON, ICON);
+            ReleaseDC(null_mut(), screen);
+            let dib = slot.as_mut().filter(|_| ok)?;
+            let mut shots: Vec<Vec<u8>> = Vec::new();
+            for background in [0u8, 255] {
+                dib.pixels_mut().fill(background);
+                DrawIconEx(dib.dc(), 0, 0, icon as HICON, ICON, ICON, 0, null_mut(), DI_NORMAL);
+                GdiFlush();
+                shots.push(dib.pixels().to_vec());
+            }
+            let mut rgba = Vec::with_capacity(shots[0].len());
+            for (b, w) in shots[0].chunks_exact(4).zip(shots[1].chunks_exact(4)) {
+                let gap = (0..3).map(|c| u32::from(w[c].saturating_sub(b[c]))).sum::<u32>() / 3;
+                let alpha = 255 - gap.min(255);
+                let un = |c: u8| if alpha == 0 { 0 } else { (u32::from(c) * 255 / alpha).min(255) as u8 };
+                rgba.extend([un(b[2]), un(b[1]), un(b[0]), alpha as u8]);
+            }
+            let mut out = Vec::new();
+            png::PngEncoder::new(&mut out).write_image(&rgba, ICON as u32, ICON as u32, ExtendedColorType::Rgba8).ok()?;
+            Some(out)
+        }
+    }
+
+    pub fn raise(hwnd: u64) {
+        // SAFETY: plain Windows calls on a handle that may be stale (then they fail).
+        unsafe {
+            let h = hwnd as usize as HWND;
+            if IsWindow(h) == 0 {
+                return;
+            }
+            if IsIconic(h) != 0 {
+                ShowWindow(h, SW_RESTORE);
+            }
+            if SetForegroundWindow(h) == 0 {
+                // Windows lets only the program that got the last input take the front: a tap of Alt counts as input.
+                keybd_event(VK_MENU as u8, 0, 0, 0);
+                keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+                SetForegroundWindow(h);
+            }
+            BringWindowToTop(h);
+        }
+    }
+
+    pub fn foreground_pid() -> u32 {
+        let mut pid = 0u32;
+        // SAFETY: no window in front gives 0.
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        }
+        pid
+    }
+
+    pub fn resize(hwnd: u64, w: u32, h: u32) {
+        // SAFETY: plain Windows calls on a handle that may be stale (then they fail).
+        unsafe {
+            let win = hwnd as usize as HWND;
+            if IsWindow(win) == 0 || IsZoomed(win) != 0 || IsIconic(win) != 0 || (GetWindowLongPtrW(win, GWL_STYLE) as u32) & WS_THICKFRAME == 0 {
+                return;
+            }
+            let mut outer: RECT = std::mem::zeroed();
+            if GetWindowRect(win, &mut outer) == 0 {
+                return;
+            }
+            // The visible frame is a little smaller than the window (invisible resize borders): keep that difference.
+            let mut vis = outer;
+            if DwmGetWindowAttribute(win, DWMWA_EXTENDED_FRAME_BOUNDS as u32, &mut vis as *mut RECT as *mut _, std::mem::size_of::<RECT>() as u32) != 0 {
+                vis = outer;
+            }
+            let cw = (outer.right - outer.left) - (vis.right - vis.left) + w as i32;
+            let ch = (outer.bottom - outer.top) - (vis.bottom - vis.top) + h as i32;
+            SetWindowPos(win, null_mut(), 0, 0, cw.max(1), ch.max(1), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 // ------------------------------------------------- functions of newer Windows 10 versions
 //
 // Looked up when needed: linking them directly would stop the whole program from starting on an
@@ -1326,5 +1643,32 @@ pub fn run_elevated_visible(program: &str, args: &str) -> Result<()> {
     {
         let _ = (program, args);
         Err(anyhow!("only available on Windows"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod window_tests {
+    use super::*;
+
+    /// On this PC's real desktop: the list reads without trouble and the icons are 32x32 PNG pictures.
+    /// (A machine without a desktop session may have no windows at all: then there is nothing to check.)
+    #[test]
+    fn the_real_window_list_reads_and_its_icons_are_small_pngs() {
+        let ws = SystemWindows;
+        let all = ws.windows(true);
+        let mut icons = 0;
+        for w in all.iter().filter(|w| w.shown && w.owner == 0 && !w.title.is_empty()).take(12) {
+            assert!(w.pid != 0 && w.rect.2 > 0 && w.rect.3 > 0, "{w:?}");
+            if let Some(png) = ws.icon(w.hwnd) {
+                let img = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+                assert_eq!((img.width(), img.height()), (32, 32));
+                icons += 1;
+            }
+        }
+        println!("{} windows, {icons} icons read", all.len());
+        for w in crate::remote::app_candidates(&all, std::process::id()) {
+            println!("offered: {:?} {} {:?} minimized={}", w.title, w.exe, w.rect, w.minimized);
+        }
+        assert!(ws.windows(false).iter().all(|w| w.title.is_empty() && w.exe.is_empty()), "the cheap read leaves the details out");
     }
 }

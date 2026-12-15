@@ -102,6 +102,11 @@ pub(crate) struct Peer {
     pub two_fa: bool,
     /// It's in Do Not Disturb (from its announcement): its dot is orange.
     pub dnd: bool,
+    /// It says in its announcement that it can share one app ("Single app"); older versions don't say.
+    pub announces_apps: bool,
+    /// It can share one app: learnt from the last remote session with it (None = not known yet); a safety net
+    /// beside the announcement.
+    pub single_app: Option<bool>,
     /// Online or not, as last told to the person (None = not known yet), and since when the
     /// state differs from that (see `presence`).
     pub told_online: Option<bool>,
@@ -122,6 +127,8 @@ impl Peer {
             preferred: None,
             two_fa: false,
             dnd: false,
+            announces_apps: false,
+            single_app: None,
             told_online: None,
             presence_change: None,
         }
@@ -810,8 +817,8 @@ impl App {
             return;
         }
         // Closing while looking at another PC's screen ends that session and goes back to the
-        // chat: the program stays open.
-        if self.remote.view.is_some() {
+        // chat: the program stays open. (An app in a window of its own doesn't take the chat's window.)
+        if self.remote_fills_window() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.end_view_on_close(ctx);
             return;
@@ -970,7 +977,7 @@ impl eframe::App for App {
 
         // Red bar while this PC's screen is shared.
         self.draw_host_bar(ui);
-        if self.remote.view.is_some() {
+        if self.remote_fills_window() {
             // Looking at another PC's screen: it fills the window, and keys go there.
             self.draw_remote_view(ui, &pal);
         } else {
@@ -985,9 +992,11 @@ impl eframe::App for App {
         self.draw_modals(&ctx, &pal, &mut actions);
         self.draw_toasts(&ctx, &pal);
         // (The remote view draws its own: dropped files go to the PC being watched.)
-        if self.remote.view.is_none() {
+        if !self.remote_fills_window() {
             self.draw_drop_overlay(&ctx, &pal);
         }
+        // One app of another PC, in a window of its own.
+        self.draw_app_window(&ctx, &pal);
 
         self.apply(&ctx, actions);
 
