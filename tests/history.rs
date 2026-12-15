@@ -58,6 +58,7 @@ fn everything_survives_a_restart() {
                 last_seen: 2,
                 last_activity: 3,
                 os: String::new(),
+                mac: String::new(),
             })
             .unwrap();
 
@@ -189,6 +190,7 @@ fn messages_can_be_deleted_and_devices_removed() {
                 last_seen: 1,
                 last_activity: 1,
                 os: String::new(),
+                mac: String::new(),
             })
             .unwrap();
         store.remove_peer("peer-b", true).unwrap();

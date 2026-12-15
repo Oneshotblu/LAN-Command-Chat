@@ -119,6 +119,8 @@ impl App {
         );
         announce.two_fa = self.announces_two_fa();
         announce.dnd = self.settings.do_not_disturb;
+        // So the others can turn this PC on while it's off (Windows only).
+        announce.mac = lancc::wol::own_mac().unwrap_or_default();
         let (discovery, discovery_error) =
             match Discovery::start(self.discovery_config(), announce, disc_tx, waker.clone()) {
                 Ok(d) => (Some(d), None),
@@ -385,9 +387,13 @@ impl App {
                 || p.rec.host != a.host
                 || moved
                 || p.rec.port != a.port
-                || (!a.os.is_empty() && p.rec.os != a.os);
+                || (!a.os.is_empty() && p.rec.os != a.os)
+                || (!a.mac.is_empty() && p.rec.mac != a.mac);
             if !a.os.is_empty() {
                 p.rec.os = a.os.clone();
+            }
+            if !a.mac.is_empty() {
+                p.rec.mac = a.mac.clone();
             }
             p.rec.name = a.name;
             p.rec.host = a.host;
@@ -412,6 +418,7 @@ impl App {
                 last_seen: now,
                 last_activity: 0,
                 os: a.os.clone(),
+                mac: a.mac.clone(),
             };
             let mut p = Peer::new(rec);
             p.seen = Some(Instant::now());
@@ -494,6 +501,7 @@ impl App {
                 last_seen: now,
                 last_activity: 0,
                 os: hello.os.clone(),
+                mac: String::new(),
             };
             self.peers.push(Peer::new(rec));
         }

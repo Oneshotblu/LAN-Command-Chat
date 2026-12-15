@@ -102,6 +102,7 @@ mod tests {
             last_seen: 0,
             last_activity: 0,
             os: String::new(),
+            mac: String::new(),
         })
     }
 

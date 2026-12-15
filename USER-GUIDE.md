@@ -71,6 +71,12 @@ A computer is missing? Make sure the app is open on it and that both PCs are on 
 Then click the network status at the top right (**Online · …** or **Check network**) to run the
 **Network check**, or click **+** to add a PC by its IP address.
 
+**Wake an offline PC.** Every Windows PC announces its network address (MAC) and the app remembers
+it. When a PC is offline, open its conversation and click **Wake** to turn it on over the network;
+a note says *"Wake signal sent"*. For this to work, Wake-on-LAN must be turned on in the PC's
+BIOS/UEFI and in the properties of its network card in Windows; it usually works only with a
+network cable.
+
 ## 3. Send a message
 
 1. Click a computer in the list.
@@ -253,12 +259,21 @@ the computer in the list). Choose **See the screen and use its mouse and keyboar
 
 **While connected**, the other screen fills the window:
 
-- Move, click, right-click, drag and scroll on the picture. Type normally, and shortcuts like Ctrl+C,
-  Ctrl+V, Alt+F4 and the arrows go to the other PC.
+- Move, click, right-click, drag and scroll on the picture. The mouse's **Back** and **Forward**
+  buttons work on the other PC too. Type normally, and shortcuts like Ctrl+C, Ctrl+V, Alt+F4 and the
+  arrows go to the other PC. Mouse buttons and keys are sent in a way that works better with games
+  and unusual programs.
 - The toolbar at the top has **Mouse & keyboard** on/off (to only watch), **Type…** to send a long
   text, **Keys ▾** for keys Windows keeps for itself (**Start**, **Alt+Tab**, **Task Manager**, Esc,
-  Enter), the screen to show, the quality (**Fast**, **Balanced**, **Sharp**) and **⛶ Full screen**. In a
-  narrow window or on the phone it wraps onto more rows, so every button stays visible.
+  Enter), the screen to show, the quality (**Fast**, **Balanced**, **Sharp**, **Data saver**), the
+  fps limit (**30** or **60**), **Stats**, the speaker button, **Share clipboard** and **⛶ Full
+  screen**. In a narrow window or on the phone it wraps onto more rows, so every button stays
+  visible.
+- **Data saver** sends 30 pictures a second and a lighter picture (at most 1920 px wide) for slow
+  Wi-Fi. **Stats** shows over the picture the fps, speed (Mbit/s), codec, resolution and ping.
+- The **speaker** button turns the other PC's sound on or off; the choice is remembered between
+  starts. If that PC has no sound, the toolbar says *"No audio from this PC"*. **Share clipboard**
+  (on by default) shares copied text and pictures in both directions (on the phone only text).
 - Next to the fps counter a small menu shows **how the picture arrives**: **PyroWave**, **H.264 · NVENC**
   (the graphics card's video encoder) or **JPEG**. Open it to choose for this session: **Auto** (the shared
   PC picks the best one both PCs can do), **PyroWave**, **H.264** or **JPEG**; only the ones that work on
@@ -274,13 +289,26 @@ the computer in the list). Choose **See the screen and use its mouse and keyboar
   also just ends the session and brings you back to the chat: LAN Command Chat stays open (close it
   again to quit). While you control the other PC, Alt+F4 goes to that PC instead.
 
+**Sound.** During the session you hear the sound of the controlled PC, also on an Android phone.
+Nothing is sent while it is silent; with sound it uses about 1.5 Mbit/s, fine for a local network.
+
+**Shared clipboard.** With **Share clipboard** on, text and pictures copied on one PC can be pasted
+on the other, in both directions (on the phone only text). It stops when you click Pause or Stop,
+and whatever was in the clipboard before the session started is not shared.
+
+**Awake during the session.** The controlled PC stays awake: it does not go to sleep or turn off
+its screen while someone is controlling it.
+
 **Speed.** The shared PC takes its screen straight from the graphics card, which also says when
-something changed (about 1 ms instead of about 30 ms per picture; up to 60 pictures a second on
-**Fast** and **Balanced**). The next picture is already on its way while your PC shows the previous one
+something changed (about 1 ms instead of about 30 ms per picture; up to 60 pictures a second, or 30
+with the fps limit or **Data saver**, on **Fast** and **Balanced**). The next picture is already on
+its way while your PC shows the previous one
 (at most two at a time, so nothing piles up). Only the parts of the screen that change are sent (a typed letter is a few kilobytes, not
 the whole screen), compressed on all the processor's cores, and the mouse and keys are sent at once.
 HDR monitors are converted to normal colours with Windows' own brightness setting. Choose
-**Fast** on a slow Wi-Fi, **Sharp** to read small text. The fps counter in the toolbar shows how fluid it is.
+**Fast** on a slow Wi-Fi, **Sharp** to read small text. If the network slows down, the picture
+becomes a little lighter to stay smooth, and turns sharp again when the network is free. The fps
+counter in the toolbar shows how fluid it is; **Stats** shows more details.
 
 **When it seems stuck.** Windows itself blocks remote control in a few moments, and a yellow note on
 the picture says so:
@@ -295,7 +323,9 @@ the picture says so:
   other every time LAN Command Chat starts there, with no more questions. (A small helper copy of the app runs as administrator for this; it
   only plays the remote mouse and keyboard, and it closes with the app or when you turn the option off.)
 
-If the connection really drops, the session ends within about 12 seconds on both PCs. Connecting again
+**If the connection drops.** The viewing window tries again by itself, up to 5 times, showing
+*"Reconnecting… (2/5)"* with a **Cancel** button. This does not happen if someone clicks Stop.
+If the connection really drops, both PCs notice within about 12 seconds. Connecting again
 from the same computer always works: it replaces the old session on the shared PC.
 
 **On the shared computer** a red bar stays on top of the screen the whole time: *"… is controlling your

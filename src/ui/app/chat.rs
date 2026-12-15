@@ -148,6 +148,22 @@ impl App {
                 {
                     actions.push(Action::RemoteView(peer_id.clone()));
                 }
+                // Offline, but we know its network card: we can try to turn it on.
+                if !bot
+                    && !peer.online()
+                    && !peer.rec.mac.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Wake").size(13.0))
+                                .fill(pal.surface)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(56.0, 40.0)),
+                        )
+                        .on_hover_text("Turn this PC on over the network. It must have Wake-on-LAN enabled in BIOS/Windows.")
+                        .clicked()
+                {
+                    actions.push(Action::Wake(peer_id.clone()));
+                }
             });
         });
     }
@@ -242,6 +258,21 @@ impl App {
                         .clicked()
                 {
                     actions.push(Action::RemoteView(peer_id.clone()));
+                }
+                // Offline, but we know its network card: we can try to turn it on.
+                if !bot
+                    && !peer.online()
+                    && !peer.rec.mac.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("⏻  Wake").family(bold_family()))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(0.0, 32.0)),
+                        )
+                        .on_hover_text("Turn this PC on over the network. It must have Wake-on-LAN enabled in BIOS/Windows.")
+                        .clicked()
+                {
+                    actions.push(Action::Wake(peer_id.clone()));
                 }
             });
         });

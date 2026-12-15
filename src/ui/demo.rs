@@ -32,6 +32,7 @@ pub fn populate(app: &mut App) {
             last_seen: if online { now } else { now - 26 * 60 * min },
             last_activity: activity,
             os: os.to_string(),
+            mac: String::new(),
         };
         let _ = app.store().upsert_peer(&rec);
         let mut p = Peer::new(rec);

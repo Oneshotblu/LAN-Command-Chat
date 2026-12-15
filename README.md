@@ -19,13 +19,15 @@ Chat between PCs on the same local network for commands, code and screenshots �
 - **⚡ Run as admin** on received commands (Windows): after confirmation they run one after another in a single administrator PowerShell window; each queued command is signed (HMAC) with a per-session key.
 - **Home bot** (🏠 Home chat): typed commands for the smart home, answered by Home Assistant on the LAN.
 - **🖥 Remote control**: see another Windows PC's screen live and use its mouse and keyboard, after the person there clicks Allow (or with that PC's master password, plus optionally a code from an authenticator app). Only changed screen regions are sent; one monitor or all; pinch-to-zoom on phones; the shared PC shows an always-on-top bar with Pause control / Stop sharing.
+- **Sound, clipboard and extras in remote control**: hear the controlled PC's sound on PC and Android, share copied text and pictures both ways, **Data saver** quality, 30/60 fps limit, automatic quality on slow networks, **Stats**, auto-reconnect, the controlled PC stays awake, mouse Back/Forward buttons.
+- **Wake-on-LAN**: offline Windows PCs show a **Wake** button in their conversation to turn them on over the network (Wake-on-LAN must be enabled in BIOS/UEFI and in the network card settings).
 - **Network check** that finds firewall blocks, Public networks, port clashes and more, and explains them in plain language with one-click fixes.
 - **Updates** from GitHub releases, checked at start and every 6 hours (can be turned off); the installer is verified by size and SHA-256 before it runs.
 - **Dedicated setup program**: per-user install wizard, no administrator rights, update in place, uninstall from Windows Settings › Apps.
 
 ## Download
 
-Binaries are **not stored in this repository** — get them from the [Releases page](https://github.com/Oneshotblu/LAN-Command-Chat/releases/latest) (`<version>` = release version, currently 1.3.3):
+Binaries are **not stored in this repository** — get them from the [Releases page](https://github.com/Oneshotblu/LAN-Command-Chat/releases/latest) (`<version>` = release version, currently 1.4.0):
 
 | Asset | What it is |
 | --- | --- |

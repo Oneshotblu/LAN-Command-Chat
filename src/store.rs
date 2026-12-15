@@ -80,6 +80,8 @@ pub struct Settings {
     pub remote_video: bool,
     /// Remote control: send the screen as PyroWave (GPU wavelet video, for fast wired networks) when the other PC can.
     pub remote_pyrowave: bool,
+    /// Remote control (viewer): play the other PC's sound, remembered between runs.
+    pub remote_audio: bool,
     /// Phone: stay connected this many minutes after the screen turns off (0 = off, -1 = always).
     pub keep_awake_min: i32,
 }
@@ -128,6 +130,9 @@ pub struct PeerRecord {
     pub last_activity: i64,
     /// "windows", "android"… (empty = not known yet).
     pub os: String,
+    /// Last known MAC address of its LAN adapter ("AA:BB:CC:DD:EE:FF"), for Wake-on-LAN
+    /// (empty = never announced).
+    pub mac: String,
 }
 
 /// One message in a conversation.
@@ -314,6 +319,7 @@ impl Store {
             presence_alerts: self.get("presence_alerts").as_deref() != Some("0"),
             remote_video: self.get("remote_video").as_deref() != Some("0"),
             remote_pyrowave: self.get("remote_pyrowave").as_deref() != Some("0"),
+            remote_audio: self.get("remote_audio").as_deref() != Some("0"),
             keep_awake_min: self.get("keep_awake_min").and_then(|v| v.parse().ok()).unwrap_or(0),
         }
     }
@@ -343,6 +349,7 @@ impl Store {
         self.set("presence_alerts", if s.presence_alerts { "1" } else { "0" })?;
         self.set("remote_video", if s.remote_video { "1" } else { "0" })?;
         self.set("remote_pyrowave", if s.remote_pyrowave { "1" } else { "0" })?;
+        self.set("remote_audio", if s.remote_audio { "1" } else { "0" })?;
         self.set("keep_awake_min", &s.keep_awake_min.to_string())?;
         Ok(())
     }
@@ -398,12 +405,13 @@ impl Store {
 
     pub fn upsert_peer(&self, p: &PeerRecord) -> Result<()> {
         self.cfg.execute(
-            "INSERT INTO peers(device_id,name,host,ip,port,key,verified,first_seen,last_seen,last_activity,os)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+            "INSERT INTO peers(device_id,name,host,ip,port,key,verified,first_seen,last_seen,last_activity,os,mac)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
              ON CONFLICT(device_id) DO UPDATE SET name=excluded.name, host=excluded.host, ip=excluded.ip,
                port=excluded.port, key=excluded.key, verified=excluded.verified,
                last_seen=MAX(last_seen, excluded.last_seen), last_activity=MAX(last_activity, excluded.last_activity),
-               os=CASE WHEN excluded.os <> '' THEN excluded.os ELSE os END",
+               os=CASE WHEN excluded.os <> '' THEN excluded.os ELSE os END,
+               mac=CASE WHEN excluded.mac <> '' THEN excluded.mac ELSE mac END",
             params![
                 p.device_id,
                 p.name,
@@ -415,7 +423,8 @@ impl Store {
                 p.first_seen,
                 p.last_seen,
                 p.last_activity,
-                p.os
+                p.os,
+                p.mac
             ],
         )?;
         Ok(())
@@ -423,7 +432,7 @@ impl Store {
 
     pub fn peers(&self) -> Result<Vec<PeerRecord>> {
         let mut st = self.cfg.prepare(
-            "SELECT device_id,name,host,ip,port,key,verified,first_seen,last_seen,last_activity,os FROM peers ORDER BY name",
+            "SELECT device_id,name,host,ip,port,key,verified,first_seen,last_seen,last_activity,os,mac FROM peers ORDER BY name",
         )?;
         let rows = st.query_map([], |r| {
             Ok(PeerRecord {
@@ -438,6 +447,7 @@ impl Store {
                 last_seen: r.get(8)?,
                 last_activity: r.get(9)?,
                 os: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                mac: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -799,6 +809,10 @@ fn upgrade_config(c: &Connection) -> Result<()> {
     let has_os: bool = c.prepare("SELECT 1 FROM pragma_table_info('peers') WHERE name='os'")?.exists([])?;
     if !has_os {
         c.execute_batch("ALTER TABLE peers ADD COLUMN os TEXT NOT NULL DEFAULT '';")?;
+    }
+    let has_mac: bool = c.prepare("SELECT 1 FROM pragma_table_info('peers') WHERE name='mac'")?.exists([])?;
+    if !has_mac {
+        c.execute_batch("ALTER TABLE peers ADD COLUMN mac TEXT NOT NULL DEFAULT '';")?;
     }
     Ok(())
 }

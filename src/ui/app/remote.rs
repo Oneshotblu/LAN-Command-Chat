@@ -30,9 +30,12 @@ pub(super) enum RemoteMsg {
 
 enum Outgoing {
     Input(InputEvent),
-    Quality(u8),
+    /// Quality level (0-2 or Data saver) and the frame-rate limit.
+    Quality(u8, u32),
     Screen(i32),
     Codec(CodecChoice),
+    /// Sound from the other PC on or off.
+    Audio(bool),
     Bye,
 }
 
@@ -44,6 +47,18 @@ pub(super) struct AskRemote {
     password: String,
     /// 6-digit code from the other PC's authenticator app (two-step verification).
     code: String,
+}
+
+/// Mouse moves are the only events that can be merged (the newest position is all that counts).
+fn is_move(o: &Outgoing) -> bool {
+    matches!(o, Outgoing::Input(InputEvent::Move { .. }))
+}
+
+/// Getting a dropped session back: the number of the try (1 to 5), when it starts, and whether it has started.
+struct Retry {
+    n: usize,
+    at: Instant,
+    started: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -68,6 +83,10 @@ pub(super) struct ViewSession {
     input_on: bool,
     out: Option<Sender<Outgoing>>,
     channel: Option<RemoteChannel>,
+    /// What was asked of the other PC (kept to ask again after a dropped connection).
+    request: String,
+    /// Reconnecting after the connection dropped (None = connected, or it never was).
+    retry: Option<Retry>,
     /// The other screen, kept up to date by the session thread.
     canvas: Arc<Mutex<Canvas>>,
     /// How pictures arrive ("H.264 · … (hardware)", "PyroWave"; empty = JPEG).
@@ -78,6 +97,8 @@ pub(super) struct ViewSession {
     /// My choice of codec for this session, and the formats besides JPEG the other PC may send.
     choice: CodecChoice,
     host_codecs: Vec<String>,
+    /// My switch: share the clipboard with the other PC while I control it.
+    share_clip: bool,
     tex: Option<TextureHandle>,
     frame_size: [usize; 2],
     /// When pictures arrived (last 2 s, for the fps counter).
@@ -98,6 +119,14 @@ pub(super) struct ViewSession {
     /// Why remote control is stuck over there right now (UAC prompt, admin window…).
     warning: Option<String>,
     quality: u8,
+    /// My frame-rate limit (30 or 60; Data saver always sends 30).
+    fps_cap: u32,
+    /// My switch: the statistics over the picture, and what they show besides the fps and the codec.
+    stats: bool,
+    mbps: f32,
+    rtt: Option<Duration>,
+    /// Bytes received at times (the last 2 s), for the Mbit/s.
+    bytes: VecDeque<(Instant, u64)>,
     held: u8,
     last_pos: Option<(f32, f32)>,
     typing: Option<String>,
@@ -160,6 +189,30 @@ const SESSION_MIN_SIZE: egui::Vec2 = vec2(360.0, 160.0);
 const FIT_TRIES: u8 = 6;
 
 impl ViewSession {
+    /// The session is over for good: give the window back, leave full screen, show why.
+    fn end(&mut self, ctx: &egui::Context, reason: String) {
+        self.restore_window(ctx);
+        if self.fullscreen {
+            self.fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.phase = Phase::Ended(reason);
+        self.out = None;
+        self.channel = None;
+        self.retry = None;
+    }
+
+    /// The connection dropped, or a try to get it back failed: wait for the next try, or give up after the last.
+    fn retry_next(&mut self, ctx: &egui::Context, why: &str) {
+        self.out = None;
+        self.channel = None;
+        let done = self.retry.as_ref().map_or(0, |r| r.n);
+        match remote::RECONNECT_WAITS.get(done) {
+            Some(wait) => self.retry = Some(Retry { n: done + 1, at: Instant::now() + *wait, started: false }),
+            None => self.end(ctx, format!("{why} It couldn't be restored after {done} tries.")),
+        }
+    }
+
     /// Give the window back the size it had before the picture changed it.
     fn restore_window(&mut self, ctx: &egui::Context) {
         self.fit = 0;
@@ -252,6 +305,8 @@ pub(super) struct PendingAsk {
     /// The other PC can show H.264 video, and PyroWave.
     h264: bool,
     pyro: bool,
+    /// The other PC can share its clipboard.
+    clip: bool,
     channel: Option<RemoteChannel>,
     at: Instant,
 }
@@ -339,9 +394,13 @@ impl App {
     fn start_view(&mut self, peer_id: String, control: bool, password: Option<String>, code: Option<String>) {
         let Some(peer) = self.peer(&peer_id) else { return };
         let name = peer.name().to_string();
-        let addr = peer.addr();
         let id = self.remote.next();
-        let canvas = Arc::new(Mutex::new(Canvas::default()));
+        // The sound starts on when this session controls the PC (and it was left on); the clipboard is offered too.
+        let canvas = Arc::new(Mutex::new(Canvas {
+            audio_on: self.settings.remote_audio && control,
+            clipboard: Some(remote::system_clipboard()),
+            ..Default::default()
+        }));
         let mut s = ViewSession {
             id,
             peer_id: peer_id.clone(),
@@ -353,12 +412,15 @@ impl App {
             input_on: false,
             out: None,
             channel: None,
+            request: String::new(),
+            retry: None,
             canvas: canvas.clone(),
             codec: String::new(),
             kind: Codec::Jpeg,
             chip: String::new(),
             choice: CodecChoice::Auto,
             host_codecs: Vec::new(),
+            share_clip: true,
             tex: None,
             frame_size: [1, 1],
             frames: VecDeque::new(),
@@ -372,6 +434,11 @@ impl App {
             screen: -1,
             warning: None,
             quality: 1,
+            fps_cap: 60,
+            stats: false,
+            mbps: 0.0,
+            rtt: None,
+            bytes: VecDeque::new(),
             held: 0,
             last_pos: None,
             typing: None,
@@ -394,6 +461,7 @@ impl App {
                 c.frames = 1;
                 (c.kind, c.chip, c.codec) = (Codec::PyroWave, "PyroWave".into(), "PyroWave (GPU wavelet video)".into());
                 c.host_codecs = vec!["pyrowave".into(), "h264".into()];
+                (c.host_audio, c.host_clip) = (true, true);
             }
             s.phase = Phase::Live;
             s.control = control;
@@ -404,17 +472,27 @@ impl App {
             ];
             s.screen = 0;
             s.frames.extend([Instant::now(); 16]);
+            (s.mbps, s.rtt) = (12.4, Some(Duration::from_millis(7)));
             self.remote.view = Some(s);
             return;
         }
+        s.request = RemoteRequest { control, password, code, v: remote::STREAM_VERSION, codecs: RemoteRequest::my_codecs(), clip: true }.encode();
+        self.remote.view = Some(s);
+        self.open_view();
+    }
+
+    /// Open the connection for the session in `self.remote.view`: the first time, or again after it dropped
+    /// (the news comes back as `RemoteMsg`s carrying the session's current `id`).
+    fn open_view(&mut self) {
+        let Some(s) = self.remote.view.as_ref() else { return };
+        let (id, peer_id, who, request, canvas) = (s.id, s.peer_id.clone(), s.name.clone(), s.request.clone(), s.canvas.clone());
+        let addr = self.peer(&peer_id).and_then(|p| p.addr());
+        let (tx, ctx) = (self.remote.tx.clone(), self.egui_ctx.clone());
         let (Some(net), Some(addr)) = (&self.net, addr) else {
-            s.phase = Phase::Ended(format!("{name} can't be reached: its address isn't known yet."));
-            self.remote.view = Some(s);
+            let _ = tx.send(RemoteMsg::OpenFailed { id, error: format!("{who} can't be reached: its address isn't known yet.") });
+            ctx.request_repaint();
             return;
         };
-        let request = RemoteRequest { control, password, code, v: remote::STREAM_VERSION, codecs: RemoteRequest::my_codecs() }.encode();
-        let (tx, ctx) = (self.remote.tx.clone(), self.egui_ctx.clone());
-        let who = name.clone();
         net.node.open_remote_with(SendTarget { device_id: peer_id, addr }, request, move |res| match res {
             Err(f) => {
                 let _ = tx.send(RemoteMsg::OpenFailed { id, error: f.friendly(&who) });
@@ -431,7 +509,6 @@ impl App {
                 });
             }
         });
-        self.remote.view = Some(s);
     }
 
     /// A file dropped on the remote screen: sent to that PC's chat like any other file message.
@@ -535,19 +612,29 @@ impl App {
                     let (otx, orx) = unbounded::<Outgoing>();
                     let ch = channel.clone();
                     std::thread::spawn(move || {
-                        for o in orx {
-                            let r = match o {
-                                Outgoing::Input(ev) => remote::send_input(&ch, &ev),
-                                Outgoing::Quality(q) => remote::send_quality(&ch, q),
-                                Outgoing::Screen(i) => remote::send_screen(&ch, i),
-                                Outgoing::Codec(c) => remote::send_codec_choice(&ch, c),
-                                Outgoing::Bye => {
-                                    remote::send_bye(&ch);
-                                    break;
+                        while let Ok(first) = orx.recv() {
+                            let mut batch = vec![first];
+                            batch.extend(orx.try_iter());
+                            let mut items = batch.into_iter().peekable();
+                            while let Some(o) = items.next() {
+                                // Mouse moves that piled up (a busy frame, a slow network): only the newest of a run is sent.
+                                if is_move(&o) && items.peek().is_some_and(is_move) {
+                                    continue;
                                 }
-                            };
-                            if r.is_err() {
-                                break;
+                                let r = match o {
+                                    Outgoing::Input(ev) => remote::send_input(&ch, &ev),
+                                    Outgoing::Quality(q, fps) => remote::send_quality(&ch, q, fps),
+                                    Outgoing::Screen(i) => remote::send_screen(&ch, i),
+                                    Outgoing::Codec(c) => remote::send_codec_choice(&ch, c),
+                                    Outgoing::Audio(on) => remote::send_listen(&ch, on),
+                                    Outgoing::Bye => {
+                                        remote::send_bye(&ch);
+                                        return;
+                                    }
+                                };
+                                if r.is_err() {
+                                    return;
+                                }
                             }
                         }
                     });
@@ -559,18 +646,35 @@ impl App {
                 }
                 RemoteMsg::OpenFailed { id, error } => {
                     if let Some(s) = self.remote.view.as_mut().filter(|s| s.id == id) {
-                        s.phase = Phase::Ended(error);
+                        if s.retry.is_some() {
+                            s.retry_next(ctx, &error);
+                        } else {
+                            s.phase = Phase::Ended(error);
+                        }
                     }
                 }
                 RemoteMsg::Viewer { id, ev } => {
                     let Some(s) = self.remote.view.as_mut().filter(|s| s.id == id) else { continue };
                     match ev {
                         ViewerEvent::Accepted { control, monitors, screen, .. } => {
+                            let (again, wanted) = (s.retry.take().is_some(), s.screen);
                             s.monitors = monitors;
                             s.screen = screen;
                             s.phase = Phase::Live;
                             s.control = control;
                             s.input_on = control && s.want_control;
+                            // A session that came back starts from the host's defaults: give it my choices again.
+                            if again && let Some(o) = &s.out {
+                                let fps = if s.quality == remote::DATA_SAVER { 30 } else { s.fps_cap };
+                                let _ = o.send(Outgoing::Quality(s.quality, fps));
+                                if s.choice != CodecChoice::Auto {
+                                    let _ = o.send(Outgoing::Codec(s.choice));
+                                }
+                                if wanted != screen && (wanted == -1 || usize::try_from(wanted).is_ok_and(|i| i < s.monitors.len())) {
+                                    s.screen = wanted;
+                                    let _ = o.send(Outgoing::Screen(wanted));
+                                }
+                            }
                         }
                         ViewerEvent::Control(on) => {
                             s.control = on;
@@ -582,16 +686,16 @@ impl App {
                                 self.toast(format!("{name} paused your mouse and keyboard: you can only watch"), ToastKind::Info);
                             }
                         }
-                        ViewerEvent::Denied(reason) | ViewerEvent::Ended(reason) => {
-                            s.restore_window(ctx);
-                            if s.fullscreen {
-                                s.fullscreen = false;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        // Dropped without anyone ending it: try again (also when a try fails); never connected: it's over.
+                        ViewerEvent::Lost(reason) => {
+                            if s.phase == Phase::Live || s.retry.is_some() {
+                                s.retry_next(ctx, &reason);
+                            } else {
+                                s.end(ctx, reason);
                             }
-                            s.phase = Phase::Ended(reason);
-                            s.out = None;
-                            s.channel = None;
                         }
+                        // Said no, or stopped by either side: no reconnecting.
+                        ViewerEvent::Denied(reason) | ViewerEvent::Ended(reason) => s.end(ctx, reason),
                         ViewerEvent::Warning(w) => s.warning = w,
                         ViewerEvent::Frame { .. } => {}
                     }
@@ -603,6 +707,20 @@ impl App {
                     }
                 }
             }
+        }
+        // A dropped session: when the wait is over, a new try (with a new id, so nothing from an older try counts).
+        if let Some(r) = self.remote.view.as_ref().and_then(|s| s.retry.as_ref()) {
+            if !r.started && Instant::now() >= r.at {
+                let id = self.remote.next();
+                if let Some(s) = self.remote.view.as_mut() {
+                    s.id = id;
+                    if let Some(r) = s.retry.as_mut() {
+                        r.started = true;
+                    }
+                }
+                self.open_view();
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
         // Copy what changed on the other screen to the graphics card (only those parts). A whole
         // picture arrives already converted by the session thread; the lock is let go before uploading.
@@ -641,6 +759,8 @@ impl App {
                     s.chip.clone_from(&c.chip);
                 }
                 s.kind = c.kind;
+                // The clipboards are shared while this session controls the PC.
+                c.clip_on = s.share_clip && s.control && s.want_control;
                 if s.host_codecs != c.host_codecs {
                     s.host_codecs.clone_from(&c.host_codecs);
                 }
@@ -650,7 +770,23 @@ impl App {
                     for _ in 0..new.min(120) {
                         s.frames.push_back(Instant::now());
                     }
+                    // Speed over the last 2 s, and the delay to the other PC.
+                    if s.bytes.back().is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(250)) {
+                        s.bytes.push_back((Instant::now(), c.bytes));
+                    }
+                    s.rtt = c.rtt;
                 }
+            }
+            if !self.opts.demo {
+                while s.bytes.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(2)) {
+                    s.bytes.pop_front();
+                }
+                s.mbps = match (s.bytes.front(), s.bytes.back()) {
+                    (Some((t0, b0)), Some((t1, b1))) if t1.duration_since(*t0) >= Duration::from_millis(500) => {
+                        (b1.saturating_sub(*b0) as f64 * 8.0 / 1e6 / t1.duration_since(*t0).as_secs_f64()) as f32
+                    }
+                    _ => 0.0,
+                };
             }
             while !self.opts.demo && s.frames.front().is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
                 s.frames.pop_front();
@@ -692,7 +828,7 @@ impl App {
             if from.name.trim().is_empty() { from.host.clone() } else { from.name.clone() }
         });
         let channel = Some(channel);
-        let (h264, pyro) = (req.wants_h264(), req.wants_pyrowave());
+        let (h264, pyro, clip) = (req.wants_h264(), req.wants_pyrowave(), req.clip);
         if !cfg!(windows) || self.opts.demo {
             refuse(channel, "This device can't share its screen. Only Windows PCs can be seen and controlled.");
             return;
@@ -739,7 +875,7 @@ impl App {
                     self.remote.totp_last = totp_step;
                 }
                 self.remote.tries.remove(&id);
-                self.start_host(ctx, id, name, req.control, true, channel, (h264, pyro));
+                self.start_host(ctx, id, name, req.control, true, channel, (h264, pyro, clip));
                 return;
             }
         }
@@ -754,6 +890,7 @@ impl App {
             control,
             h264,
             pyro,
+            clip,
             channel,
             at: Instant::now(),
         });
@@ -777,13 +914,25 @@ impl App {
         self.toast(format!("{name} tried to reach your screen with {what}."), ToastKind::Warn);
     }
 
-    /// `(h264, pyro)`: what the other PC can show besides JPEG.
-    fn start_host(&mut self, ctx: &egui::Context, peer_id: String, name: String, control: bool, by_password: bool, channel: Option<RemoteChannel>, (h264, pyro): (bool, bool)) {
-        let ctl = HostControl::with_monitors(control, platform::virtual_screen(), platform::monitors());
+    /// `(h264, pyro, clip)`: what the other PC can show besides JPEG, and whether it shares its clipboard.
+    fn start_host(
+        &mut self,
+        ctx: &egui::Context,
+        peer_id: String,
+        name: String,
+        control: bool,
+        by_password: bool,
+        channel: Option<RemoteChannel>,
+        (h264, pyro, clip): (bool, bool, bool),
+    ) {
+        let mut ctl = HostControl::with_monitors(control, platform::virtual_screen(), platform::monitors());
         // Video when the other PC can show it and the setting allows it (a failing encoder falls back to JPEG).
         ctl.video.store(h264 && self.settings.remote_video, Ordering::Relaxed);
         // PyroWave the same, when it can also run here; it comes first when both can.
         ctl.pyrowave.store(pyro && self.settings.remote_pyrowave && lancc::pyrowave::available(), Ordering::Relaxed);
+        // The sound (sent only when the viewer asks) and, when the viewer can, the shared clipboard.
+        ctl.audio = Some(lancc::audio::system_source());
+        ctl.clipboard = clip.then(remote::system_clipboard);
         let id = self.remote.next();
         if let Some(channel) = channel {
             if let Err(e) = remote::accept(&channel, control, &ctl) {
@@ -960,7 +1109,7 @@ impl App {
         match answer {
             Some(Some(allow_control)) => {
                 let p = self.remote.pending.take().unwrap();
-                self.start_host(ctx, p.peer_id, p.name, allow_control, false, p.channel, (p.h264, p.pyro));
+                self.start_host(ctx, p.peer_id, p.name, allow_control, false, p.channel, (p.h264, p.pyro, p.clip));
             }
             Some(None) => {
                 let p = self.remote.pending.take().unwrap();
@@ -1103,7 +1252,7 @@ impl App {
         }
         let Some(s) = self.remote.view.as_mut() else { return };
         let live = s.phase == Phase::Live;
-        let capturing = live && s.control && s.input_on && !modal_open;
+        let capturing = live && s.control && s.input_on && !modal_open && s.retry.is_none();
 
         // Keyboard → the other computer (taken out before any button here can react to it).
         if capturing && s.typing.is_none() {
@@ -1150,7 +1299,7 @@ impl App {
         }
 
         // Toolbar: every control stays visible; on narrow screens (phones) it wraps onto more rows.
-        let (mut stop, mut again) = (false, false);
+        let (mut stop, mut again, mut cancel) = (false, false, false);
         let fps = s.frames.len() / 2;
         egui::Panel::top("remote-toolbar")
             .frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0, pal.border)).inner_margin(Margin::symmetric(10, 8)))
@@ -1277,19 +1426,67 @@ impl App {
                             }
                         }
                     }
-                    let names = ["Fast", "Balanced", "Sharp"];
-                    let before = s.quality;
+                    let names = ["Fast", "Balanced", "Sharp", "Data saver"];
+                    let before = (s.quality, s.fps_cap);
                     egui::ComboBox::from_id_salt("remote-quality")
                         .selected_text(names[s.quality as usize])
                         .show_ui(ui, |ui| {
                             for (i, n) in names.iter().enumerate() {
-                                ui.selectable_value(&mut s.quality, i as u8, *n);
+                                let r = ui.selectable_value(&mut s.quality, i as u8, *n);
+                                if i as u8 == remote::DATA_SAVER {
+                                    r.on_hover_text("30 fps, about 3 Mbit/s, pictures no wider than 1920: for slow or metered networks");
+                                }
                             }
                         });
-                    if s.quality != before
+                    // Frame-rate limit: Data saver always uses 30.
+                    let saver = s.quality == remote::DATA_SAVER;
+                    ui.add_enabled_ui(!saver, |ui| {
+                        egui::ComboBox::from_id_salt("remote-fps")
+                            .width(70.0)
+                            .selected_text(format!("{} fps", if saver { 30 } else { s.fps_cap }))
+                            .show_ui(ui, |ui| {
+                                for n in [60, 30] {
+                                    ui.selectable_value(&mut s.fps_cap, n, format!("{n} fps"));
+                                }
+                            });
+                    })
+                    .response
+                    .on_hover_text("The most pictures per second the other computer sends");
+                    if (s.quality, s.fps_cap) != before
                         && let Some(o) = &s.out
                     {
-                        let _ = o.send(Outgoing::Quality(s.quality));
+                        let _ = o.send(Outgoing::Quality(s.quality, if saver { 30 } else { s.fps_cap }));
+                    }
+                    if ui.add(egui::Button::new("Stats").selected(s.stats).min_size(vec2(0.0, 30.0))).on_hover_text("Show speed, codec, size and delay over the picture").clicked() {
+                        s.stats = !s.stats;
+                    }
+                    // The other PC's sound, and the shared clipboard.
+                    let (audio_on, host_audio, host_clip) = {
+                        let c = s.canvas.lock().unwrap();
+                        (c.audio_on, c.host_audio, c.host_clip)
+                    };
+                    if host_audio {
+                        let (icon, tip) = if audio_on {
+                            ("🔊", "Sound from the other computer: on (click to turn it off)")
+                        } else {
+                            ("🔇", "Sound from the other computer: off (click to turn it on)")
+                        };
+                        if ui.add(egui::Button::new(icon).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
+                            s.canvas.lock().unwrap().audio_on = !audio_on;
+                            self.settings.remote_audio = !audio_on; // remembered for the next sessions, and the next runs
+                            let _ = self.store.save_settings(&self.settings);
+                            if let Some(o) = &s.out {
+                                let _ = o.send(Outgoing::Audio(!audio_on));
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new("No audio from this PC").size(12.0).color(pal.muted));
+                    }
+                    if host_clip && s.control {
+                        let tip = "While you control the other computer, what you copy on one is ready to paste on the other (text and pictures)";
+                        if ui.add(egui::Button::new("Share clipboard").selected(s.share_clip).min_size(vec2(0.0, 30.0))).on_hover_text(tip).clicked() {
+                            s.share_clip = !s.share_clip;
+                        }
                     }
                     if !mobile && ui.add(egui::Button::new("⛶ Full screen").selected(s.fullscreen)).clicked() {
                         s.fullscreen = !s.fullscreen;
@@ -1461,6 +1658,34 @@ impl App {
                         painter.rect_filled(r, CornerRadius::same(10), Color32::from_rgb(0xfb, 0xbf, 0x24));
                         painter.galley(r.min + vec2(14.0, 9.0), galley, Color32::BLACK);
                     }
+                    // Statistics over the picture (small, top left).
+                    if s.stats {
+                        let delay = match s.rtt {
+                            Some(d) if d.as_millis() == 0 => "ping <1 ms".to_string(),
+                            Some(d) => format!("ping {} ms", d.as_millis()),
+                            None => "ping …".to_string(),
+                        };
+                        let how = if s.chip.is_empty() { "JPEG" } else { s.chip.as_str() };
+                        let text = format!("{fps} fps · {:.1} Mbit/s · {how} · {}×{} · {delay}", s.mbps, s.frame_size[0], s.frame_size[1]);
+                        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.0), Color32::WHITE);
+                        let r = Rect::from_min_size(avail.left_top() + vec2(8.0, 8.0), galley.size() + vec2(14.0, 8.0));
+                        painter.rect_filled(r, CornerRadius::same(6), Color32::from_black_alpha(160));
+                        painter.galley(r.min + vec2(7.0, 4.0), galley, Color32::WHITE);
+                    }
+                    // The connection dropped: the last picture stays, dimmed, while it is tried again.
+                    if let Some(r) = &s.retry {
+                        painter.rect_filled(avail, 0.0, Color32::from_black_alpha(150));
+                        painter.text(
+                            avail.center() - vec2(0.0, 26.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("Reconnecting… ({}/{})", r.n, remote::RECONNECT_WAITS.len()),
+                            egui::FontId::new(22.0, bold_family()),
+                            Color32::WHITE,
+                        );
+                        if ui.put(Rect::from_center_size(avail.center() + vec2(0.0, 22.0), vec2(110.0, 32.0)), egui::Button::new("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    }
                     if capturing {
                         if ui.rect_contains_pointer(rect) {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -1540,6 +1765,13 @@ impl App {
             }
         } else if stop {
             self.stop_view(&ctx);
+        } else if cancel {
+            // Gives up reconnecting: the old tries' answers are ignored from now on.
+            let id = self.remote.next();
+            if let Some(s) = self.remote.view.as_mut() {
+                s.id = id;
+                s.end(&ctx, "Reconnecting was cancelled.".into());
+            }
         }
     }
 }
@@ -1669,7 +1901,8 @@ fn pointer_to_remote(s: &mut ViewSession, ui: &Ui, area: Rect, visible: Rect, re
                     PointerButton::Primary => MouseButton::Left,
                     PointerButton::Secondary => MouseButton::Right,
                     PointerButton::Middle => MouseButton::Middle,
-                    _ => continue,
+                    PointerButton::Extra1 => MouseButton::Back,
+                    PointerButton::Extra2 => MouseButton::Forward,
                 };
                 if touch && s.right_next && b == MouseButton::Left {
                     b = MouseButton::Right;
@@ -1678,8 +1911,10 @@ fn pointer_to_remote(s: &mut ViewSession, ui: &Ui, area: Rect, visible: Rect, re
                     MouseButton::Left => 1,
                     MouseButton::Right => 2,
                     MouseButton::Middle => 4,
+                    MouseButton::Back => 8,
+                    MouseButton::Forward => 16,
                 };
-                if touch && b != MouseButton::Middle {
+                if touch && matches!(b, MouseButton::Left | MouseButton::Right) {
                     if pressed {
                         if visible.contains(pos) {
                             s.touch = Some((pos, Instant::now()));
@@ -2080,13 +2315,14 @@ impl App {
                     control: true,
                     h264: false,
                     pyro: false,
+                    clip: false,
                     channel: None,
                     at: Instant::now(),
                 })
             }
-            "remote-host" => self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false)),
+            "remote-host" => self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false)),
             "remote-host-admin" => {
-                self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false));
+                self.start_host(ctx, "demo-build".into(), "Build Server".into(), true, false, None, (false, false, false));
                 if let Some(h) = &self.remote.host {
                     h.ctl.admin_in_front.store(true, Ordering::Relaxed);
                 }
@@ -2120,6 +2356,7 @@ mod address_tests {
             last_seen: 0,
             last_activity: 0,
             os: String::new(),
+            mac: String::new(),
         })
     }
 

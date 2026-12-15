@@ -4,14 +4,15 @@
 
 mod common;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::*;
 use crossbeam_channel::{Receiver, unbounded};
-use lancc::remote::{self, Canvas, Codec, CodecChoice, HostControl, InputEvent, MouseButton, RemoteRequest, ViewerEvent};
+use lancc::audio;
+use lancc::remote::{self, Canvas, Clip, Clipboard, ClipboardMaker, Codec, CodecChoice, HostControl, InputEvent, MouseButton, RemoteRequest, ViewerEvent};
 use lancc::transport::{NodeEvent, RemoteChannel, SendTarget};
 
 /// Connect a viewer to a host; returns (viewer side, host side, request as received).
@@ -29,8 +30,13 @@ fn connect(viewer: &TestNode, host: &TestNode, req: RemoteRequest) -> (RemoteCha
 
 /// Run the viewer loop in a thread; its events arrive on the returned channel.
 fn start_viewer(ch: RemoteChannel) -> (Receiver<ViewerEvent>, Arc<Mutex<Canvas>>) {
+    start_viewer_with(ch, Canvas::default())
+}
+
+/// The same with a canvas set up first (sound and clipboard wishes).
+fn start_viewer_with(ch: RemoteChannel, canvas: Canvas) -> (Receiver<ViewerEvent>, Arc<Mutex<Canvas>>) {
     let (tx, rx) = unbounded();
-    let canvas = Arc::new(Mutex::new(Canvas::default()));
+    let canvas = Arc::new(Mutex::new(canvas));
     let c = canvas.clone();
     thread::spawn(move || remote::run_viewer(ch, c, |ev| drop(tx.send(ev))));
     (rx, canvas)
@@ -158,7 +164,7 @@ fn view_and_control_session() {
     assert_eq!(got.lock().unwrap().len(), sent.len(), "no input while control is paused");
 
     // Quality can change during the session; images keep coming.
-    remote::send_quality(&v, 2).unwrap();
+    remote::send_quality(&v, 2, 60).unwrap();
     next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Frame { .. }).then_some(()));
 
     // The viewer leaves: the host's session ends.
@@ -306,7 +312,7 @@ fn the_session_stays_alive_while_no_picture_can_be_taken() {
     while Instant::now() < deadline {
         match events.recv_timeout(Duration::from_millis(500)) {
             Ok(ViewerEvent::Frame { .. }) => messages += 1,
-            Ok(ViewerEvent::Ended(why)) => panic!("the session ended: {why}"),
+            Ok(ViewerEvent::Ended(why) | ViewerEvent::Lost(why)) => panic!("the session ended: {why}"),
             _ => {}
         }
     }
@@ -543,6 +549,7 @@ fn master_password_and_two_step_code_over_the_wire() {
         code: code.map(Into::into),
         v: remote::STREAM_VERSION,
         codecs: RemoteRequest::my_codecs(),
+        clip: false,
     };
     // Password + current code: let in.
     let ev = host_decides(&host, &viewer, req("correct horse", Some(&code)), &hash, &totp, now);
@@ -573,4 +580,483 @@ fn master_password_and_two_step_code_over_the_wire() {
     }
     let seen: OldRequest = serde_json::from_str(&req("correct horse", Some(&code)).encode()).unwrap();
     assert!(seen.control && seen.password.as_deref() == Some("correct horse") && seen.code.as_deref() == Some(code.as_str()) && seen.v == 2);
+}
+
+// ------------------------------------------------------------ sound and clipboard
+
+type Raw = (u8, Vec<u8>, Vec<u8>);
+
+/// Every message the host sends, read on a thread (a read with a time limit could lose half a message).
+fn raw_messages(ch: RemoteChannel) -> Receiver<Raw> {
+    let (tx, rx) = unbounded();
+    thread::spawn(move || {
+        while let Ok(m) = ch.recv_msg() {
+            if tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// The (JSON, data) of the next message with this tag within `ms`; None = none came.
+fn next_tagged(rx: &Receiver<Raw>, tag: u8, ms: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while let Ok((t, json, data)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if t == tag {
+            return Some((json, data));
+        }
+    }
+    None
+}
+
+fn wait_until(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+/// The sound the fake source plays: one rising ramp per packet.
+fn ramp() -> Vec<i16> {
+    (0..audio::PACKET_SAMPLES as i32).map(|i| (i * 13 - 12_000) as i16).collect()
+}
+
+/// Dropping it ends the fake capture.
+struct StopCapture(Arc<AtomicBool>);
+
+impl Drop for StopCapture {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+/// A fake sound source: a packet every 20 ms while it runs (`running`), counting its starts.
+fn fake_audio(running: Arc<AtomicBool>, starts: Arc<AtomicUsize>) -> audio::Source {
+    Arc::new(move |mut on_packet| {
+        starts.fetch_add(1, Ordering::Relaxed);
+        running.store(true, Ordering::Relaxed);
+        let alive = running.clone();
+        thread::spawn(move || {
+            while alive.load(Ordering::Relaxed) {
+                on_packet(ramp());
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Ok(Box::new(StopCapture(running.clone())) as Box<dyn Send>)
+    })
+}
+
+/// A host (view only) with this sound source, and the viewer's raw end of the session.
+fn start_sound_host(source: Option<audio::Source>) -> (RemoteChannel, Receiver<Raw>, HostControl, thread::JoinHandle<String>) {
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
+    let mut ctl = HostControl::new(false);
+    ctl.audio = source;
+    remote::accept(&h, false, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+    std::mem::forget((host, viewer));
+    let rx = raw_messages(v.clone());
+    (v, rx, ctl, host_thread)
+}
+
+#[test]
+fn sound_packets_round_trip() {
+    let pcm = ramp();
+    let bytes = audio::encode_packet(&pcm);
+    assert_eq!(bytes.len(), audio::PACKET_SAMPLES * 2, "20 ms of 48 kHz stereo 16-bit");
+    assert_eq!(audio::decode_packet(&bytes), Some(pcm));
+    assert_eq!(audio::decode_packet(&bytes[..bytes.len() - 1]), None, "half a sample");
+    assert_eq!(audio::decode_packet(&[]), None);
+}
+
+#[test]
+fn sound_is_sent_only_when_the_viewer_asks() {
+    let (running, starts) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (v, rx, ctl, host_thread) = start_sound_host(Some(fake_audio(running.clone(), starts.clone())));
+    let (accepted, _) = next_tagged(&rx, b'A', 10_000).expect("accepted");
+    assert!(String::from_utf8_lossy(&accepted).contains(r#""audio":true"#), "the host says it can send sound");
+    // A viewer that doesn't ask hears nothing, and nothing is even captured.
+    assert!(next_tagged(&rx, b'M', 1_500).is_none(), "no sound without a request");
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+    // Asked: whole packets arrive, as the source made them.
+    remote::send_listen(&v, true).unwrap();
+    let (json, data) = next_tagged(&rx, b'M', 5_000).expect("sound after the request");
+    let head: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    assert_eq!((head["rate"].as_u64(), head["ch"].as_u64()), (Some(48_000), Some(2)));
+    assert_eq!(audio::decode_packet(&data), Some(ramp()));
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    // Asked to stop: the capture ends and the packets stop (those already on the way may still arrive).
+    remote::send_listen(&v, false).unwrap();
+    assert!(wait_until(5, || !running.load(Ordering::Relaxed)), "the capture ended");
+    thread::sleep(Duration::from_millis(300));
+    while rx.try_recv().is_ok() {}
+    assert!(next_tagged(&rx, b'M', 600).is_none(), "no more sound");
+    // And again on request.
+    remote::send_listen(&v, true).unwrap();
+    assert!(next_tagged(&rx, b'M', 5_000).is_some());
+    assert_eq!(starts.load(Ordering::Relaxed), 2);
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    assert!(wait_until(5, || !running.load(Ordering::Relaxed)), "the capture ends with the session");
+}
+
+#[test]
+fn a_host_without_sound_says_so_and_sends_none() {
+    // No source at all: the host doesn't offer sound, and a request for it is ignored.
+    let (v, rx, ctl, host_thread) = start_sound_host(None);
+    let (accepted, _) = next_tagged(&rx, b'A', 10_000).expect("accepted");
+    assert!(!String::from_utf8_lossy(&accepted).contains("audio"));
+    remote::send_listen(&v, true).unwrap();
+    assert!(next_tagged(&rx, b'M', 1_000).is_none());
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    // A source that can't start (no sound card): the viewer is told and the session goes on.
+    let failing: audio::Source = Arc::new(|_| Err("no sound output on this PC".to_string()));
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
+    let mut ctl = HostControl::new(false);
+    ctl.audio = Some(failing);
+    remote::accept(&h, false, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+    let (events, canvas) = start_viewer_with(v.clone(), Canvas { audio_on: true, ..Default::default() }); // asks for sound by itself
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    assert!(wait_until(10, || !canvas.lock().unwrap().host_audio), "the viewer learns there is no sound from that PC");
+    expect_picture(&events, &canvas, 3);
+    remote::send_bye(&v);
+    host_thread.join().unwrap();
+    drop((host, viewer));
+}
+
+/// A clipboard in memory: `copy` is the person copying, `sets` counts what the session wrote.
+#[derive(Clone, Default)]
+struct FakeClipboard {
+    content: Arc<Mutex<Option<Clip>>>,
+    sets: Arc<AtomicUsize>,
+}
+
+impl Clipboard for FakeClipboard {
+    fn get(&mut self) -> Option<Clip> {
+        self.content.lock().unwrap().clone()
+    }
+    fn set(&mut self, clip: Clip) {
+        self.sets.fetch_add(1, Ordering::Relaxed);
+        *self.content.lock().unwrap() = Some(clip);
+    }
+}
+
+impl FakeClipboard {
+    fn maker(&self) -> ClipboardMaker {
+        let me = self.clone();
+        Arc::new(move || Some(Box::new(me.clone()) as Box<dyn Clipboard>))
+    }
+    fn copy(&self, clip: Clip) {
+        *self.content.lock().unwrap() = Some(clip);
+    }
+    fn holds(&self) -> Option<Clip> {
+        self.content.lock().unwrap().clone()
+    }
+    fn sets(&self) -> usize {
+        self.sets.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn clipboards_follow_each_other_while_the_viewer_controls_the_pc() {
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, req) = connect(&viewer, &host, RemoteRequest { control: true, clip: true, v: remote::STREAM_VERSION, ..Default::default() });
+    assert!(req.clip, "the viewer says it can share its clipboard");
+    let (host_clip, viewer_clip) = (FakeClipboard::default(), FakeClipboard::default());
+    host_clip.copy(Clip::Text("from before the session".into()));
+    let mut ctl = HostControl::new(true);
+    ctl.clipboard = req.clip.then(|| host_clip.maker());
+    remote::accept(&h, true, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+    let canvas = Canvas { clipboard: Some(viewer_clip.maker()), clip_on: true, ..Default::default() };
+    let (events, _) = start_viewer_with(v.clone(), canvas);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(viewer_clip.holds(), None, "what was copied before the session is not shared");
+
+    // Viewer to host, then host to viewer.
+    viewer_clip.copy(Clip::Text("from the viewer è".into()));
+    assert!(wait_until(5, || host_clip.holds() == Some(Clip::Text("from the viewer è".into()))), "text reaches the host");
+    host_clip.copy(Clip::Text("from the host".into()));
+    assert!(wait_until(5, || viewer_clip.holds() == Some(Clip::Text("from the host".into()))), "text reaches the viewer");
+    // A picture goes through as well.
+    let pic = Clip::Image { w: 3, h: 2, rgba: (0..24).map(|i| i * 10).collect() };
+    viewer_clip.copy(pic.clone());
+    assert!(wait_until(5, || host_clip.holds() == Some(pic.clone())), "the picture reaches the host");
+    // Nothing bounces back and forth: the host was written twice, the viewer once.
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!((host_clip.sets(), viewer_clip.sets()), (2, 1));
+
+    // While the host has paused control, nothing comes in, and what its person copies then isn't sent later.
+    ctl.control.store(false, Ordering::Relaxed);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Control(false)).then_some(()));
+    viewer_clip.copy(Clip::Text("while paused".into()));
+    host_clip.copy(Clip::Text("private, copied while paused".into()));
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(host_clip.holds(), Some(Clip::Text("private, copied while paused".into())));
+    ctl.control.store(true, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(viewer_clip.holds(), Some(Clip::Text("while paused".into())), "nothing from the pause arrives later");
+
+    // Stopped: no more changes (the host's end stops at once).
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    let before = (host_clip.sets(), viewer_clip.sets());
+    viewer_clip.copy(Clip::Text("after the end".into()));
+    thread::sleep(Duration::from_millis(1_200));
+    assert_eq!((host_clip.sets(), viewer_clip.sets()), before);
+    drop((host, viewer));
+}
+
+#[test]
+fn clipboards_are_not_shared_unless_the_host_offers_it() {
+    // A host with no clipboard to share (an old one, or the viewer didn't ask) doesn't offer it and ignores the viewer's.
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { control: true, v: remote::STREAM_VERSION, ..Default::default() });
+    let (host_clip, viewer_clip) = (FakeClipboard::default(), FakeClipboard::default());
+    let ctl = HostControl::new(true); // no `clipboard`
+    remote::accept(&h, true, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(|_: &InputEvent| {});
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, fake_screen(), inject));
+    let canvas = Canvas { clipboard: Some(viewer_clip.maker()), clip_on: true, ..Default::default() };
+    let (events, canvas) = start_viewer_with(v.clone(), canvas);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    assert!(!canvas.lock().unwrap().host_clip);
+    viewer_clip.copy(Clip::Text("stays here".into()));
+    v.send_msg(b'Y', br#"{"kind":"text"}"#, b"sent anyway").unwrap();
+    thread::sleep(Duration::from_millis(1_200));
+    assert_eq!((host_clip.holds(), host_clip.sets()), (None, 0));
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    drop((host, viewer));
+}
+
+// ------------------------------------------------- data saver, rate, ping, input checks, reconnecting
+
+/// The host's side of a session with a view-only host that records what reaches `inject`; the screen is
+/// as wide as the host is asked for (like the real grabber). Returns the viewer's end, its events and canvas.
+fn start_scaled_session(inject: Arc<dyn Fn(&InputEvent) + Send + Sync>, control: bool) -> Session {
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { control, v: remote::STREAM_VERSION, ..Default::default() });
+    let ctl = HostControl::new(control);
+    remote::accept(&h, control, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let screen = move |_area: Option<(i32, i32, i32, i32)>, max_w: u32, out: &mut Vec<u8>| {
+        let (w, h) = (max_w.min(3840), max_w.min(3840) * 9 / 16);
+        *out = solid(w, h, [10, 120, 60, 255]);
+        Some((w, h, None))
+    };
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, screen, inject));
+    let (events, canvas) = start_viewer(v.clone());
+    std::mem::forget((host, viewer));
+    (v, events, canvas, ctl, host_thread)
+}
+
+#[test]
+fn data_saver_sends_smaller_pictures_and_an_older_host_reads_balanced() {
+    let (v, events, canvas, _ctl, host_thread) = start_scaled_session(Arc::new(|_: &InputEvent| {}), false);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Frame { .. }).then_some(()));
+    assert_eq!(canvas.lock().unwrap().width, remote::MAX_WIDTH, "balanced: the screen's own width");
+    // Data saver: 30 fps at most, nothing wider than 1920 (the host follows at once).
+    assert_eq!(remote::quality_preset(remote::DATA_SAVER), (1920, 30, 50));
+    assert!(remote::video_kbps(remote::DATA_SAVER) < remote::video_kbps(0), "the lowest video rate of all presets");
+    remote::send_quality(&v, remote::DATA_SAVER, 30).unwrap();
+    assert!(wait_until(10, || canvas.lock().unwrap().width == 1920), "pictures are 1920 wide in Data saver");
+    // Back to Sharp: the full width again.
+    remote::send_quality(&v, 2, 60).unwrap();
+    assert!(wait_until(10, || canvas.lock().unwrap().width == remote::MAX_WIDTH));
+    remote::send_bye(&v);
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn an_older_host_ignores_what_it_does_not_know_and_uses_balanced() {
+    // What an older host (before Data saver) reads from the viewer's quality message.
+    #[derive(serde::Deserialize)]
+    struct OldQuality {
+        level: u8,
+    }
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
+    remote::send_quality(&v, remote::DATA_SAVER, 30).unwrap();
+    let (tag, json, _) = h.recv_msg().unwrap();
+    assert_eq!(tag, b'Q');
+    let old: OldQuality = serde_json::from_slice(&json).unwrap();
+    assert_eq!(old.level, 1, "Balanced, not Sharp: {}", String::from_utf8_lossy(&json));
+    assert!(String::from_utf8_lossy(&json).contains(r#""saver":true"#), "a new host knows what it means");
+    // The ordinary presets read the same on both.
+    remote::send_quality(&v, 2, 60).unwrap();
+    let (_, json, _) = h.recv_msg().unwrap();
+    assert_eq!(serde_json::from_slice::<OldQuality>(&json).unwrap().level, 2);
+    assert!(!String::from_utf8_lossy(&json).contains("saver"));
+    // An extra mouse button is a word an older host doesn't know: its event is simply not understood there.
+    let back = serde_json::to_string(&InputEvent::Button { button: MouseButton::Back, down: true, ctrl: false, shift: false }).unwrap();
+    assert!(back.contains(r#""button":"back""#), "{back}");
+}
+
+#[test]
+fn the_viewers_frame_rate_limit_is_followed() {
+    // A fake screen that counts how often the host looks at it: 60 fps allowed, then 30.
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
+    let ctl = HostControl::new(false);
+    remote::accept(&h, false, &ctl).unwrap();
+    let host_ctl = ctl.clone();
+    let looks = Arc::new(AtomicUsize::new(0));
+    let n = looks.clone();
+    let screen = move |_area: Option<(i32, i32, i32, i32)>, _max_w: u32, out: &mut Vec<u8>| {
+        n.fetch_add(1, Ordering::Relaxed);
+        *out = solid(64, 64, [1, 2, 3, 255]);
+        Some((64, 64, Some(false))) // the card says "unchanged": nothing is sent, only the pacing shows
+    };
+    let host_thread = thread::spawn(move || remote::run_host(h, host_ctl, screen, Arc::new(|_: &InputEvent| {})));
+    let (events, _) = start_viewer(v.clone());
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    let rate = |secs: f64| {
+        let before = looks.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_secs_f64(secs));
+        (looks.load(Ordering::Relaxed) - before) as f64 / secs
+    };
+    let fast = rate(1.0);
+    remote::send_quality(&v, 1, 30).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let slow = rate(1.0);
+    println!("frame-rate limit: {fast:.0} looks/s at 60, {slow:.0} at 30");
+    assert!(slow < fast * 0.75 && slow < 40.0, "30 fps limit: {fast:.0} looks/s before, {slow:.0} after");
+    remote::send_bye(&v);
+    host_thread.join().unwrap();
+    drop((host, viewer));
+}
+
+#[test]
+fn input_that_makes_no_sense_is_dropped_or_limited_before_it_is_applied() {
+    let got: Arc<Mutex<Vec<InputEvent>>> = Arc::default();
+    let sink = got.clone();
+    let inject: Arc<dyn Fn(&InputEvent) + Send + Sync> = Arc::new(move |ev: &InputEvent| sink.lock().unwrap().push(ev.clone()));
+    let (v, events, _canvas, ctl, host_thread) = start_scaled_session(inject, true);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    for ev in [
+        InputEvent::Move { x: 5.0, y: -3.0 },                    // outside the screen: kept on its edge
+        InputEvent::Move { x: f32::NAN, y: 0.5 },                // not a number: dropped
+        InputEvent::Wheel { dy: 1e9, dx: -1e9 },                 // absurd: limited
+        InputEvent::Wheel { dy: f32::INFINITY, dx: 0.0 },        // dropped
+        InputEvent::Key { vk: 0, ctrl: false, shift: false, alt: false, win: false },      // no such key
+        InputEvent::Key { vk: 0xFFFF, ctrl: false, shift: false, alt: false, win: false }, // no such key
+        InputEvent::Key { vk: 0x41, ctrl: false, shift: false, alt: false, win: false },   // a real one ends the test
+    ] {
+        remote::send_input(&v, &ev).unwrap();
+    }
+    assert!(wait_until(5, || got.lock().unwrap().len() >= 3), "the valid ones arrive");
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        *got.lock().unwrap(),
+        vec![
+            InputEvent::Move { x: 1.0, y: 0.0 },
+            InputEvent::Wheel { dy: 30.0, dx: -30.0 },
+            InputEvent::Key { vk: 0x41, ctrl: false, shift: false, alt: false, win: false },
+        ]
+    );
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn the_host_answers_a_ping_and_the_viewer_measures_the_delay() {
+    // Raw: the answer is the ping, as it came.
+    let (v, rx, ctl, host_thread) = start_sound_host(None);
+    v.send_msg(b'T', br#"{"n":42}"#, &[]).unwrap();
+    let (json, data) = next_tagged(&rx, b'O', 5_000).expect("the host answers a ping");
+    assert_eq!((json.as_slice(), data.len()), (br#"{"n":42}"#.as_slice(), 0));
+    v.send_msg(b'T', b"nonsense", &[]).unwrap(); // not a ping: no answer, and the session goes on
+    assert!(next_tagged(&rx, b'O', 500).is_none());
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+    // The viewer pings by itself and keeps the last round trip.
+    let (v, events, canvas, ctl, host_thread) = start_scaled_session(Arc::new(|_: &InputEvent| {}), false);
+    assert_eq!(canvas.lock().unwrap().rtt, None, "nothing measured yet");
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Frame { .. }).then_some(()));
+    assert!(wait_until(10, || canvas.lock().unwrap().rtt.is_some()), "the first ping is answered");
+    let rtt = canvas.lock().unwrap().rtt.unwrap();
+    assert!(rtt < Duration::from_secs(2), "{rtt:?} on the same PC");
+    assert!(canvas.lock().unwrap().bytes > 0, "the received pictures are counted");
+    remote::send_bye(&v);
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
+}
+
+#[test]
+fn there_is_no_reconnecting_after_a_stop_only_after_a_dropped_connection() {
+    // The waits between tries.
+    let waits: Vec<u64> = remote::RECONNECT_WAITS.iter().map(Duration::as_secs).collect();
+    assert_eq!(waits, [1, 2, 4, 8, 8]);
+    // The shared PC stops the session: the viewer is told it ended (not "lost").
+    let (v, events, _canvas, ctl, host_thread) = start_scaled_session(Arc::new(|_: &InputEvent| {}), false);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Frame { .. }).then_some(()));
+    ctl.stop.store(true, Ordering::Relaxed);
+    let why = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Ended(r) => Some(r),
+        ViewerEvent::Lost(r) => panic!("a stop is not a lost connection: {r}"),
+        _ => None,
+    });
+    assert!(why.contains("stopped"), "{why}");
+    host_thread.join().unwrap();
+    assert!(!events.iter().take(50).any(|ev| matches!(ev, ViewerEvent::Lost(_))), "nothing says 'lost' after the stop");
+    drop(v);
+    // The viewer stops: the host sees the viewer leave.
+    let (v, _events, _canvas, _ctl, host_thread) = start_scaled_session(Arc::new(|_: &InputEvent| {}), false);
+    thread::sleep(Duration::from_millis(300));
+    remote::send_bye(&v);
+    assert!(host_thread.join().unwrap().contains("ended the session"));
+    // The connection is cut with no goodbye: that is what the viewer tries again after.
+    let (host, viewer) = (start_node("HOST"), start_node("VIEWER"));
+    let (v, h, _) = connect(&viewer, &host, RemoteRequest { v: remote::STREAM_VERSION, ..Default::default() });
+    remote::accept(&h, false, &HostControl::new(false)).unwrap();
+    let (events, _) = start_viewer(v);
+    next_matching(&events, 10, |ev| matches!(ev, ViewerEvent::Accepted { .. }).then_some(()));
+    h.close();
+    let why = next_matching(&events, 10, |ev| match ev {
+        ViewerEvent::Lost(r) => Some(r),
+        ViewerEvent::Ended(r) => panic!("a cut connection is not an end on purpose: {r}"),
+        _ => None,
+    });
+    assert!(why.contains("lost"), "{why}");
+    drop((host, viewer));
+}
+
+#[test]
+fn pure_digital_silence_is_not_sent() {
+    // A source that plays nothing at first (all zeros), then a sound: only the sound is sent.
+    let loud = Arc::new(AtomicBool::new(false));
+    let l = loud.clone();
+    let source: audio::Source = Arc::new(move |mut on_packet| {
+        let (alive, l) = (Arc::new(AtomicBool::new(true)), l.clone());
+        let a = alive.clone();
+        thread::spawn(move || {
+            while a.load(Ordering::Relaxed) {
+                on_packet(if l.load(Ordering::Relaxed) { ramp() } else { vec![0; audio::PACKET_SAMPLES] });
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Ok(Box::new(StopCapture(alive)) as Box<dyn Send>)
+    });
+    let (v, rx, ctl, host_thread) = start_sound_host(Some(source));
+    remote::send_listen(&v, true).unwrap();
+    assert!(next_tagged(&rx, b'M', 1_500).is_none(), "silence is not worth sending");
+    loud.store(true, Ordering::Relaxed);
+    let (_, data) = next_tagged(&rx, b'M', 5_000).expect("the sound arrives");
+    assert_eq!(audio::decode_packet(&data), Some(ramp()));
+    ctl.stop.store(true, Ordering::Relaxed);
+    host_thread.join().unwrap();
 }

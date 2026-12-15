@@ -13,11 +13,14 @@
 //! - [`install`]   the built-in per-user installer / uninstaller
 //! - [`homebot`]   the local home bot (typed commands answered by Home Assistant on the LAN)
 //! - [`pyrowave`]  GPU wavelet video for the remote desktop (optional, Windows with Vulkan)
+//! - [`audio`]     the shared PC's sound for the remote desktop (loopback capture and playback)
+//! - [`wol`]       Wake-on-LAN (turning an offline PC on from the network)
 
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod admin_input;
 pub mod admin_shell;
+pub mod audio;
 pub mod crypto;
 pub mod discovery;
 pub mod frames;
@@ -39,6 +42,7 @@ pub mod tray;
 pub mod transport;
 pub mod update;
 pub mod video;
+pub mod wol;
 
 /// Product name shown in the UI, notifications and firewall rules.
 pub const APP_NAME: &str = "LAN Command Chat";

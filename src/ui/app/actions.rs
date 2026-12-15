@@ -52,6 +52,14 @@ impl App {
             Action::BotSay(text) => self.send_to_bot(&text),
             Action::RunAdmin(cmd, peer) => self.request_run_admin(cmd, peer),
             Action::RemoteView(peer) => self.ask_remote(peer),
+            Action::Wake(id) => {
+                let mac = self.peer(&id).and_then(|p| lancc::wol::parse_mac(&p.rec.mac));
+                let ip = self.peer(&id).and_then(|p| p.rec.ip.parse().ok());
+                match mac {
+                    Some(mac) if lancc::wol::wake(mac, ip) > 0 => self.toast("Wake signal sent", ToastKind::Ok),
+                    _ => self.toast("Couldn't send the wake signal", ToastKind::Warn),
+                }
+            }
             Action::PreferIp(id, ip) => self.prefer_ip(&id, ip),
             Action::ComposerEdit(op) => self.composer_op(ctx, op),
             Action::MessageMenu(id, pos) => self.open_message_menu(ctx, id, pos),

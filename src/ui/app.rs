@@ -412,6 +412,8 @@ enum Action {
     RunAdmin(String, String),
     /// See (and control) a computer's screen.
     RemoteView(String),
+    /// Turn an offline computer on with Wake-on-LAN.
+    Wake(String),
     /// Edit the message box (right-click menu, Command-mode line tools).
     ComposerEdit(textmenu::EditOp),
     /// Right-click on a message: open its menu there.

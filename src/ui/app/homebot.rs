@@ -51,6 +51,7 @@ impl App {
             last_seen: lancc::now_ms(),
             last_activity: last,
             os: "bot".into(),
+            mac: String::new(),
         });
         p.demo_online = true;
         self.peers.insert(0, p);

@@ -408,6 +408,13 @@ mod win_impl {
         pub fn name(&self) -> &str { &self.name }
         pub fn is_hardware(&self) -> bool { self.hardware }
 
+        /// Change the average bit rate while running. False = this encoder can't (the caller may start a new one).
+        pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+            let Some(codec) = &self.codec else { return false };
+            // SAFETY: key and value are valid references.
+            unsafe { codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &var_u32(kbps.saturating_mul(1000))) }.is_ok()
+        }
+
         /// Read one available output sample into `out`. Returns Ok even when the MFT had no output.
         fn pull_output(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
             let provides = self.out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
@@ -817,6 +824,7 @@ mod stub {
         }
         pub fn name(&self) -> &str { "" }
         pub fn is_hardware(&self) -> bool { false }
+        pub fn set_bitrate(&mut self, _kbps: u32) -> bool { false }
         pub fn encode(&mut self, _bgra: &[u8], _keyframe: bool) -> Result<Vec<u8>, String> {
             Err("not available".into())
         }
@@ -950,6 +958,29 @@ mod tests {
         let white = ((100 + 32) * w + (39 * 16 + 32)) * 4;
         assert!(rgba[white] > 200 && rgba[white + 1] > 200 && rgba[white + 2] > 200,
                 "square pixel was {:?}", &rgba[white..white + 4]);
+    }
+
+    /// The adaptive rate lowers the bit rate of a running encoder (when this one can: else the host starts a new one):
+    /// either way the pictures keep decoding.
+    #[cfg(windows)]
+    #[test]
+    fn the_bit_rate_can_change_while_running() {
+        let (w, h) = (640usize, 360usize);
+        let mut encoder = H264Encoder::new(w as u32, h as u32, 30, 8000).expect("encoder");
+        let mut decoder = H264Decoder::new().expect("decoder");
+        let frame = vec![120u8, 40, 10, 255].repeat(w * h);
+        let mut decoded = 0;
+        for n in 0..30u32 {
+            if n == 10 {
+                let changed = encoder.set_bitrate(1500);
+                println!("set_bitrate(1500) on {}: {changed}", encoder.name());
+            }
+            let data = encoder.encode(&frame, n == 0).expect("encode");
+            if !data.is_empty() && decoder.decode(&data).expect("decode").is_some() {
+                decoded += 1;
+            }
+        }
+        assert!(decoded >= 20, "only {decoded} pictures decoded");
     }
 
     #[cfg(windows)]
