@@ -502,11 +502,17 @@ impl Ctx {
     }
 
     fn handle_incoming_inner(&self, stream: TcpStream, ip: IpAddr) -> Result<(), String> {
+        let mut stream = stream;
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
         stream.set_nodelay(true).ok();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-        let mut stream = stream;
+        if crate::apkshare::looks_like_http(&stream) {
+            let _ = crate::apkshare::serve(&mut stream);
+            (self.waker)();
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
         let mut hs = self
             .builder()
             .and_then(|b| b.build_responder())

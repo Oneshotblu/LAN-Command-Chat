@@ -1,6 +1,6 @@
 [package]
 name = "lan_command_chat"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 description = "LAN Command Chat - fast, encrypted, local-network chat for commands, code and screenshots"
 license = "MIT"
@@ -84,6 +84,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     # Keep the shared PC awake during a remote session (src/remote.rs).
     "Win32_System_Power",
+    # Has the clipboard changed? Its sequence number says (src/remote.rs).
+    "Win32_System_DataExchange",
     "Win32_System_SystemInformation",
     "Win32_System_Performance",
     "Win32_System_Pipes",

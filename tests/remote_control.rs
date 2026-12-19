@@ -734,20 +734,30 @@ fn a_host_without_sound_says_so_and_sends_none() {
     drop((host, viewer));
 }
 
-/// A clipboard in memory: `copy` is the person copying, `sets` counts what the session wrote.
+/// A clipboard in memory: `copy` is the person copying, `sets` counts what the session wrote, `looks` what it read.
+/// Like Windows it knows whether it changed since this handle last read it (`version` counts every change).
 #[derive(Clone, Default)]
 struct FakeClipboard {
     content: Arc<Mutex<Option<Clip>>>,
     sets: Arc<AtomicUsize>,
+    looks: Arc<AtomicUsize>,
+    version: Arc<AtomicUsize>,
+    seen: usize,
 }
 
 impl Clipboard for FakeClipboard {
     fn get(&mut self) -> Option<Clip> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        self.seen = self.version.load(Ordering::Relaxed);
         self.content.lock().unwrap().clone()
     }
     fn set(&mut self, clip: Clip) {
         self.sets.fetch_add(1, Ordering::Relaxed);
+        self.version.fetch_add(1, Ordering::Relaxed);
         *self.content.lock().unwrap() = Some(clip);
+    }
+    fn changed(&mut self) -> bool {
+        self.version.load(Ordering::Relaxed) != self.seen
     }
 }
 
@@ -757,7 +767,11 @@ impl FakeClipboard {
         Arc::new(move || Some(Box::new(me.clone()) as Box<dyn Clipboard>))
     }
     fn copy(&self, clip: Clip) {
+        self.version.fetch_add(1, Ordering::Relaxed);
         *self.content.lock().unwrap() = Some(clip);
+    }
+    fn looks(&self) -> usize {
+        self.looks.load(Ordering::Relaxed)
     }
     fn holds(&self) -> Option<Clip> {
         self.content.lock().unwrap().clone()
@@ -798,6 +812,10 @@ fn clipboards_follow_each_other_while_the_viewer_controls_the_pc() {
     // Nothing bounces back and forth: the host was written twice, the viewer once.
     thread::sleep(Duration::from_millis(1_500));
     assert_eq!((host_clip.sets(), viewer_clip.sets()), (2, 1));
+    // A clipboard that hasn't changed isn't read again (a screenshot on it costs ~40 ms a look, twice a second, on each PC).
+    let looks = (host_clip.looks(), viewer_clip.looks());
+    thread::sleep(Duration::from_millis(1_500));
+    assert_eq!((host_clip.looks(), viewer_clip.looks()), looks);
 
     // While the host has paused control, nothing comes in, and what its person copies then isn't sent later.
     ctl.control.store(false, Ordering::Relaxed);

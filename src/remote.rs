@@ -523,6 +523,11 @@ pub trait Clipboard: Send {
     /// What is on it now (None = empty, or something that isn't shared).
     fn get(&mut self) -> Option<Clip>;
     fn set(&mut self, clip: Clip);
+    /// Can it have changed since `get` last read it? False = certainly not, so nobody reads (and compares) a
+    /// big picture twice a second for nothing. The default can't tell.
+    fn changed(&mut self) -> bool {
+        true
+    }
 }
 
 /// Opens a clipboard (None when there is none to open).
@@ -537,21 +542,38 @@ pub fn system_clipboard() -> ClipboardMaker {
 mod system_clip {
     use super::{Clip, Clipboard};
 
-    pub struct System(arboard::Clipboard);
+    /// The clipboard and the sequence number it had when `get` last read it.
+    pub struct System(arboard::Clipboard, u32);
 
     pub fn open() -> Option<System> {
-        arboard::Clipboard::new().ok().map(System)
+        arboard::Clipboard::new().ok().map(|c| System(c, 0))
+    }
+
+    /// Windows counts every change of the clipboard (0 = can't tell, e.g. no access to it).
+    fn sequence() -> u32 {
+        #[cfg(windows)]
+        // SAFETY: plain call, no arguments.
+        return unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        #[cfg(not(windows))]
+        0
     }
 
     impl Clipboard for System {
         fn get(&mut self) -> Option<Clip> {
-            if let Ok(text) = self.0.get_text()
-                && !text.is_empty()
-            {
-                return Some(Clip::Text(text));
+            let seq = sequence();
+            let text = self.0.get_text();
+            let image = if matches!(&text, Ok(t) if !t.is_empty()) { None } else { Some(self.0.get_image()) };
+            // (Someone else holding the clipboard just now: it is looked at again next time.)
+            if !matches!(text, Err(arboard::Error::ClipboardOccupied)) && !matches!(image, Some(Err(arboard::Error::ClipboardOccupied))) {
+                self.1 = seq;
             }
-            let img = self.0.get_image().ok()?;
-            Some(Clip::Image { w: img.width as u32, h: img.height as u32, rgba: img.bytes.into_owned() })
+            match image {
+                None => text.ok().map(Clip::Text),
+                Some(img) => {
+                    let img = img.ok()?;
+                    Some(Clip::Image { w: img.width as u32, h: img.height as u32, rgba: img.bytes.into_owned() })
+                }
+            }
         }
 
         fn set(&mut self, clip: Clip) {
@@ -559,6 +581,11 @@ mod system_clip {
                 Clip::Text(text) => self.0.set_text(text),
                 Clip::Image { w, h, rgba } => self.0.set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: rgba.into() }),
             };
+        }
+
+        fn changed(&mut self) -> bool {
+            let now = sequence();
+            now == 0 || now != self.1
         }
     }
 }
@@ -644,6 +671,9 @@ impl ClipSync {
     fn poll(&self, send: bool) -> io::Result<()> {
         let msg = {
             let mut g = self.inner.lock().unwrap();
+            if !g.0.changed() {
+                return Ok(());
+            }
             let Some(clip) = g.0.get() else { return Ok(()) };
             let now = clip.fingerprint();
             if now == g.1 {
@@ -739,10 +769,15 @@ const ADAPT_CALM: Duration = Duration::from_secs(4);
 /// A running H.264 encoder that can't change its rate is replaced at most this often (and only for a big gap).
 const REBUILD_EVERY: Duration = Duration::from_secs(5);
 
+/// A picture the network takes longer than this to accept is a slow one. One slow picture says nothing (a big key
+/// picture alone takes that long on a slow Wi-Fi); `SLOW_RUN` in a row mean the link can't carry the rate.
+const SLOW_SEND: Duration = Duration::from_millis(60);
+const SLOW_RUN: u32 = 3;
+
 /// Is the queue towards the viewer building up? `waited` = how long the host had to wait for the viewer
-/// to acknowledge earlier pictures, `sent_in` = how long the network took to take the last picture.
-pub fn is_congested(waited: Duration, sent_in: Duration) -> bool {
-    waited > Duration::from_millis(100) || sent_in > Duration::from_millis(150)
+/// to acknowledge earlier pictures, `slow_sends` = how many of the last pictures in a row the network was slow to take.
+pub fn is_congested(waited: Duration, slow_sends: u32) -> bool {
+    waited > Duration::from_millis(100) || slow_sends >= SLOW_RUN
 }
 
 /// One step of the adaptive rate (kbit/s, or JPEG quality: any unit that has a `target` and a `floor`).
@@ -1525,7 +1560,7 @@ pub fn run_host(
     let mut enc = Encoders::default();
     // Adaptive rate: the share (percent) of the preset's H.264 bit rate / JPEG quality used now, since
     // when the queue towards the viewer has been quiet, and when the share last changed.
-    let (mut pct, mut calm_since, mut rate_changed) = (100u32, Instant::now(), Instant::now());
+    let (mut pct, mut calm_since, mut rate_changed, mut slow_sends) = (100u32, Instant::now(), Instant::now(), 0u32);
     while !ended.load(Ordering::Relaxed) && !ctl.stop.load(Ordering::Relaxed) {
         // Tell the viewer when Windows blocks remote control (UAC prompt, lock screen,
         // administrator window in front) and when it's fine again.
@@ -1694,7 +1729,10 @@ pub fn run_host(
             Codec::Jpeg => ADAPT_MIN_JPEG * 100 / u32::from(preset_q),
             Codec::PyroWave => 100, // (its budget stays as the preset says)
         };
-        let congested = is_congested(waited, sent_in);
+        if !sent_in.is_zero() {
+            slow_sends = if sent_in > SLOW_SEND { slow_sends + 1 } else { 0 };
+        }
+        let congested = is_congested(waited, slow_sends);
         if congested {
             calm_since = Instant::now();
         }
@@ -1709,7 +1747,8 @@ pub fn run_host(
         } else {
             Duration::from_millis(1000 / fps as u64)
         };
-        let work = t0.elapsed();
+        // (Time spent waiting for the viewer or for the network isn't work: resting for it again would idle a slow link.)
+        let work = t0.elapsed().saturating_sub(waited + sent_in);
         let rest = period.saturating_sub(work).max(work);
         std::thread::sleep(rest);
     }
@@ -2557,8 +2596,9 @@ mod tests {
         assert_eq!(adapt_rate(100, 3_000, 1_500, true, s(0), s(0)), 1_500);
         // What counts as a queue: a long wait for the viewer's acknowledgements, or a slow write to the network.
         let ms = Duration::from_millis;
-        assert!(!is_congested(ms(20), ms(10)));
-        assert!(is_congested(ms(300), ms(10)) && is_congested(ms(0), ms(400)));
+        assert!(!is_congested(ms(20), 0));
+        assert!(is_congested(ms(300), 0) && is_congested(ms(0), 3));
+        assert!(!is_congested(ms(0), 2), "one or two slow pictures (a big key picture) are no sign of a slow network");
     }
 
     #[test]

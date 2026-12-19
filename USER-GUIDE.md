@@ -463,8 +463,17 @@ only inside your local network.
 version (and to other phones) with the same encryption, and it **works only on local Wi-Fi**: it
 never uses mobile data, and it stops networking when the phone leaves Wi-Fi.
 
-**Install:** copy the .apk to the phone and open it. Android asks to allow installing apps from
-that source the first time. You can also use `adb install LAN-Command-Chat-<version>.apk`.
+**Install from your PC with a QR code, no internet needed:** on the PC, open **Settings › Android app**
+and click **Get the Android app** (or **Phone? Get the Android app** in the **+** dialog). A QR code
+appears: scan it with the phone camera. The phone must be on the same Wi-Fi. When Android asks,
+allow installing apps from your browser. Keep the dialog open while the phone downloads the file
+(the link stops working when you close it, and expires after 10 minutes anyway); it shows
+*Downloaded 1 time* when the phone has downloaded the app. If this PC has more than one network
+address, choose the right one from the menu in the dialog. If the app isn't included next to the
+program, the dialog says so and lets you **Choose APK file…** from the PC.
+
+**Install another way:** copy the .apk to the phone and open it. Android asks to allow installing
+apps from that source the first time. You can also use `adb install LAN-Command-Chat-<version>.apk`.
 
 **Use:**
 

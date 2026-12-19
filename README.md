@@ -24,6 +24,7 @@ Chat between PCs on the same local network for commands, code and screenshots �
 - **Wake-on-LAN**: offline Windows PCs show a **Wake** button in their conversation to turn them on over the network (Wake-on-LAN must be enabled in BIOS/UEFI and in the network card settings).
 - **Network check** that finds firewall blocks, Public networks, port clashes and more, and explains them in plain language with one-click fixes.
 - **Updates** from GitHub releases, checked at start and every 6 hours (can be turned off); the installer is verified by size and SHA-256 before it runs.
+- **Android app from the PC**: in Settings › Android app, **Get the Android app** shows a QR code to download the APK from this PC to a phone on the same Wi-Fi — no internet needed.
 - **Dedicated setup program**: per-user install wizard, no administrator rights, update in place, uninstall from Windows Settings › Apps.
 
 ## Download

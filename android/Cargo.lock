@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "lan_command_chat"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "lan_command_chat_android"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "android_logger",
  "chrono",

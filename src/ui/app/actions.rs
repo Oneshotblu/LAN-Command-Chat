@@ -602,6 +602,7 @@ impl App {
             || self.confirm_open.is_some()
             || self.file_browser.is_some()
             || self.confirm_run.is_some()
+            || self.apk_dialog.is_some()
     }
 
     /// Back button: close what's open, step back to the list, or (Android) leave the app running in the background.
@@ -614,6 +615,8 @@ impl App {
             self.gallery = None;
         } else if self.file_browser.is_some() {
             self.file_browser = None;
+        } else if self.apk_dialog.is_some() {
+            self.apk_dialog = None;
         } else if self.confirm_open.is_some() {
             self.confirm_open = None;
         } else if self.confirm_run.is_some() {

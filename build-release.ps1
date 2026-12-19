@@ -95,26 +95,9 @@ Set-Content -Encoding ascii -Path (Join-Path $stage 'Install LAN Command Chat.cm
 )
 Write-Host "Program: $exe" -ForegroundColor Green
 
-$zip = Join-Path $dist "LAN-Command-Chat-$tag-win64.zip"
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-Write-Host "Portable package: $zip" -ForegroundColor Green
-
-# The dedicated setup program: carries the program inside it (compressed) and installs it for
-# the current user with a small wizard (no administrator rights).
-Write-Host "Building the setup program..." -ForegroundColor Cyan
-$env:LANCC_SETUP_PAYLOAD = (Resolve-Path (Join-Path $targetDir 'release\lan_command_chat.exe')).Path
-Push-Location setup
-cargo build --release
-$ok = $LASTEXITCODE -eq 0
-Pop-Location
-$env:LANCC_SETUP_PAYLOAD = $null
-if (-not $ok) { throw "Setup build failed" }
-$setupTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'setup\target' }
-$setup = Join-Path $dist "LAN-Command-Chat-Setup-$tag.exe"
-Copy-Item (Join-Path $setupTarget 'release\lancc_setup.exe') $setup -Force
-Write-Host "Setup: $setup" -ForegroundColor Green
-
 # Android app (needs the Android SDK + NDK, Java from Android Studio, and `cargo install cargo-apk`).
+# Built before packaging so the APK goes beside the program in the portable zip and in the setup.
+$apkBuilt = $null
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "$env:LOCALAPPDATA\Android\Sdk" }
 $ndk = Get-ChildItem "$sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
 $jbr = "C:\Program Files\Android\Android Studio\jbr"
@@ -124,15 +107,46 @@ if ($ndk -and (Get-Command cargo-apk -ErrorAction SilentlyContinue)) {
     if (-not $env:JAVA_HOME -and (Test-Path $jbr)) { $env:JAVA_HOME = $jbr }
     if ($env:JAVA_HOME) { $env:PATH = "$env:JAVA_HOME\bin;$env:PATH" }
     Push-Location android
+    $savedTargetDir = $env:CARGO_TARGET_DIR
     $env:CARGO_TARGET_DIR = $null   # the Android app keeps its own android\target folder
     cargo apk build --release
     $ok = $LASTEXITCODE -eq 0
+    $env:CARGO_TARGET_DIR = $savedTargetDir
     Pop-Location
-    if (-not $ok) { throw "Android build failed" }
-    $apk = Join-Path $dist "LAN-Command-Chat-$tag.apk"
-    Copy-Item 'android\target\release\apk\LAN-Command-Chat.apk' $apk -Force
-    Write-Host "Android app: $apk" -ForegroundColor Green
+    if ($ok) {
+        $apk = Join-Path $dist "LAN-Command-Chat-$tag.apk"
+        Copy-Item 'android\target\release\apk\LAN-Command-Chat.apk' $apk -Force
+        $apkBuilt = $apk
+        Write-Host "Android app: $apk" -ForegroundColor Green
+    } else {
+        Write-Host "Android build failed: this release goes out without the APK." -ForegroundColor Yellow
+        $apkBuilt = $null
+    }
 } else {
     Write-Host "Android SDK/NDK or cargo-apk not found: skipped the Android app." -ForegroundColor Yellow
 }
+if ($apkBuilt) {
+    Copy-Item $apkBuilt (Join-Path $stage 'LAN-Command-Chat.apk') -Force
+}
+
+$zip = Join-Path $dist "LAN-Command-Chat-$tag-win64.zip"
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+Write-Host "Portable package: $zip" -ForegroundColor Green
+
+# The dedicated setup program: carries the program inside it (compressed) and installs it for
+# the current user with a small wizard (no administrator rights).
+Write-Host "Building the setup program..." -ForegroundColor Cyan
+$env:LANCC_SETUP_PAYLOAD = (Resolve-Path (Join-Path $targetDir 'release\lan_command_chat.exe')).Path
+$env:LANCC_SETUP_APK = $apkBuilt
+Push-Location setup
+cargo build --release
+$ok = $LASTEXITCODE -eq 0
+Pop-Location
+$env:LANCC_SETUP_PAYLOAD = $null
+$env:LANCC_SETUP_APK = $null
+if (-not $ok) { throw "Setup build failed" }
+$setupTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'setup\target' }
+$setup = Join-Path $dist "LAN-Command-Chat-Setup-$tag.exe"
+Copy-Item (Join-Path $setupTarget 'release\lancc_setup.exe') $setup -Force
+Write-Host "Setup: $setup" -ForegroundColor Green
 Write-Host "Done: version $tag." -ForegroundColor Green

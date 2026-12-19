@@ -64,6 +64,9 @@ impl App {
         if self.remote.ask.is_some() {
             self.draw_remote_ask(ctx, pal, frame);
         }
+        if self.apk_dialog.is_some() {
+            self.draw_apk_dialog(ctx, pal, frame);
+        }
         // Last, so it sits on top of anything else that's open.
         if self.remote.pending.is_some() {
             self.draw_remote_prompt(ctx, pal, frame);
@@ -75,6 +78,7 @@ impl App {
         let mut cancel = false;
         let mut install_now = false;
         let mut check_now = false;
+        let mut open_apk = false;
         let update_status = self.update.status.clone();
         let updates_ok = self.updates_supported() && !self.opts.demo;
         let fp = self.identity.fingerprint();
@@ -259,6 +263,19 @@ impl App {
                 });
                 ui.end_row();
 
+                ui.label("Android app");
+                ui.vertical(|ui| {
+                    if cfg!(windows) {
+                        if ui.button("Get the Android app").on_hover_text("Install it on a phone on the same Wi-Fi with a QR code (no internet needed)").clicked() {
+                            open_apk = true;
+                        }
+                        ui.label(RichText::new("For Android 8 and newer, on the same Wi-Fi.").size(12.0).color(pal.muted));
+                    } else {
+                        ui.label(RichText::new("Only on Windows.").size(12.5).color(pal.muted));
+                    }
+                });
+                ui.end_row();
+
                 ui.label("Security");
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("This PC's key: {fp}")).monospace().size(12.5));
@@ -296,6 +313,9 @@ impl App {
         });
         if check_now {
             self.check_updates_now();
+        }
+        if open_apk {
+            self.open_apk_dialog();
         }
         if install_now {
             match lancc::install::install(&platform::current_exe()) {
@@ -396,6 +416,7 @@ impl App {
     fn draw_add_peer(&mut self, ctx: &egui::Context, pal: &Palette, frame: egui::Frame) {
         let mut close = false;
         let mut find = false;
+        let mut open_apk = false;
         let r = egui::Modal::new(Id::unique("add-peer")).frame(frame).show(ctx, |ui| {
             let Some((text, err)) = self.add_peer.as_mut() else { return };
             ui.set_width(dialog_width(ctx, 430.0));
@@ -415,6 +436,10 @@ impl App {
             }
             if let Some(e) = err {
                 ui.label(RichText::new(e.as_str()).color(pal.danger));
+            }
+            ui.add_space(6.0);
+            if cfg!(windows) && ui.link("Phone? Get the Android app").clicked() {
+                open_apk = true;
             }
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -445,7 +470,10 @@ impl App {
                 }
             }
         }
-        if close || r.should_close() {
+        if open_apk {
+            self.add_peer = None;
+            self.open_apk_dialog();
+        } else if close || r.should_close() {
             self.add_peer = None;
         }
     }
@@ -825,6 +853,164 @@ impl App {
 /// Dialog width that fits small (phone) screens.
 fn dialog_width(ctx: &egui::Context, wanted: f32) -> f32 {
     wanted.min(ctx.content_rect().width() - 56.0).max(200.0)
+}
+
+/// "Get the Android app": the QR code and link to download the APK over the LAN.
+pub(super) struct ApkDialog {
+    token: String,
+    addrs: Vec<std::net::Ipv4Addr>,
+    ip: Option<std::net::Ipv4Addr>,
+    path: Option<PathBuf>,
+    qr: Option<TextureHandle>,
+    qr_url: String,
+}
+
+impl Drop for ApkDialog {
+    fn drop(&mut self) {
+        lancc::apkshare::close();
+    }
+}
+
+/// A QR code as a picture: black modules on white, with the usual white margin.
+fn qr_image(text: &str) -> Option<egui::ColorImage> {
+    let (side, dark) = lancc::totp::qr_matrix(text)?;
+    let (quiet, scale) = (4usize, 6usize);
+    let n = (side + quiet * 2) * scale;
+    let mut img = egui::ColorImage::new([n, n], vec![Color32::WHITE; n * n]);
+    for y in 0..side {
+        for x in 0..side {
+            if dark[y * side + x] {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.pixels[((y + quiet) * scale + dy) * n + (x + quiet) * scale + dx] = Color32::BLACK;
+                    }
+                }
+            }
+        }
+    }
+    Some(img)
+}
+
+impl App {
+    pub(super) fn open_apk_dialog(&mut self) {
+        self.apk_dialog = None;
+        let mut addrs: Vec<std::net::Ipv4Addr> = Vec::new();
+        for (_, ip, _) in lancc::discovery::local_ipv4() {
+            if !addrs.contains(&ip) {
+                addrs.push(ip);
+            }
+        }
+        let path = platform::current_exe()
+            .parent()
+            .map(|d| d.join(lancc::apkshare::LOCAL_APK_NAME))
+            .filter(|p| p.is_file());
+        let token = lancc::apkshare::begin(path.clone(), lancc::apkshare::SHARE_TTL);
+        self.apk_dialog = Some(ApkDialog {
+            token,
+            ip: addrs.first().copied(),
+            addrs,
+            path,
+            qr: None,
+            qr_url: String::new(),
+        });
+    }
+
+    fn draw_apk_dialog(&mut self, ctx: &egui::Context, pal: &Palette, frame: egui::Frame) {
+        let port = self.settings.port;
+        let mut close = false;
+        let mut choose = false;
+        // Refresh the download counter and the expiry notice while the dialog is open.
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let r = {
+            let Some(d) = self.apk_dialog.as_mut() else { return };
+            egui::Modal::new(Id::unique("apk-share")).frame(frame).show(ctx, |ui| {
+                ui.set_width(dialog_width(ctx, 430.0));
+                ui.label(RichText::new("Get the Android app").family(bold_family()).size(19.0));
+                ui.add_space(8.0);
+                let small = |t: &str| RichText::new(t.to_string()).size(12.5).color(pal.muted);
+                if d.path.is_none() {
+                    ui.add(egui::Label::new(small("The Android app is not included in this copy.")).wrap());
+                    ui.add_space(8.0);
+                    if ui.button("Choose APK file…").clicked() {
+                        choose = true;
+                    }
+                } else if lancc::apkshare::expired() {
+                    ui.add(egui::Label::new(small("This link has expired. Close this window and open it again for a new code.")).wrap());
+                } else if let Some(ip) = d.ip {
+                    let url = lancc::apkshare::url(&ip.to_string(), port, &d.token);
+                    if d.qr_url != url {
+                        d.qr_url = url.clone();
+                        d.qr = qr_image(&url)
+                            .map(|img| ui.ctx().load_texture(format!("apk-qr-{url}"), img, egui::TextureOptions::NEAREST));
+                    }
+                    ui.vertical_centered(|ui| {
+                        if let Some(t) = &d.qr {
+                            ui.add(egui::Image::new((t.id(), vec2(260.0, 260.0))));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&url).monospace().size(12.0)).selectable(true));
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(small(
+                            "Scan with the phone camera. The phone must be on the same Wi-Fi. When Android asks, allow installing apps from your browser.",
+                        ))
+                        .wrap(),
+                    );
+                    if d.addrs.len() > 1 {
+                        let addrs = d.addrs.clone();
+                        let mut picked = d.ip;
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(small("Network address"));
+                            egui::ComboBox::from_id_salt("apk-share-ip")
+                                .selected_text(d.ip.map(|i| i.to_string()).unwrap_or_default())
+                                .show_ui(ui, |ui| {
+                                    for ip in addrs {
+                                        ui.selectable_value(&mut picked, Some(ip), ip.to_string());
+                                    }
+                                });
+                        });
+                        d.ip = picked;
+                    }
+                    let n = lancc::apkshare::downloads();
+                    if n > 0 {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(if n == 1 { "Downloaded 1 time".to_string() } else { format!("Downloaded {n} times") }).size(12.5).color(pal.ok));
+                    }
+                } else {
+                    ui.add(egui::Label::new(small("This PC isn't connected to a network.")).wrap());
+                }
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new("Close").min_size(vec2(0.0, 30.0))).clicked() {
+                        close = true;
+                    }
+                });
+            })
+        };
+        if choose {
+            #[cfg(not(target_os = "android"))]
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Choose the Android app (APK)")
+                .add_filter("Android app", &["apk"])
+                .pick_file()
+            {
+                lancc::apkshare::set_path(path.clone());
+                if let Some(d) = self.apk_dialog.as_mut() {
+                    d.path = Some(path);
+                }
+            }
+        }
+        if close || r.should_close() {
+            self.apk_dialog = None;
+        }
+    }
 }
 
 /// Folder picker (desktop only).

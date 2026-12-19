@@ -550,6 +550,8 @@ pub struct App {
     usage_active: Arc<AtomicBool>,
     /// New versions on GitHub.
     update: updates::UpdateState,
+    /// "Get the Android app": QR dialog serving the APK to a phone on the same Wi-Fi.
+    apk_dialog: Option<modals::ApkDialog>,
 }
 
 fn composer_id() -> Id {
@@ -686,6 +688,7 @@ impl App {
             usage: None,
             usage_active: Arc::new(AtomicBool::new(true)),
             update: updates::UpdateState::default(),
+            apk_dialog: None,
         };
         ctx.add_plugin(textmenu::SelectionWatcher(app.selected_text.clone()));
         app.apply_theme(ctx);

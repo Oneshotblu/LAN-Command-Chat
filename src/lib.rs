@@ -20,6 +20,7 @@
 pub mod android;
 pub mod admin_input;
 pub mod admin_shell;
+pub mod apkshare;
 pub mod audio;
 pub mod crypto;
 pub mod discovery;

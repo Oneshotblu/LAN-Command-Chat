@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=setup.manifest");
     println!("cargo:rerun-if-env-changed=LANCC_SETUP_PAYLOAD");
+    println!("cargo:rerun-if-env-changed=LANCC_SETUP_APK");
 
     // The one version, MAJOR.MINOR.PATCH, kept in ../VERSION (the app's).
     let version_file = app.join("VERSION");
@@ -51,6 +52,31 @@ fn main() {
         }
     };
     std::fs::write(out.join("payload.deflate"), packed).unwrap();
+
+    // The Android app, compressed (empty when the release was built without it).
+    let apk_candidates: Vec<PathBuf> = std::env::var("LANCC_SETUP_APK")
+        .ok()
+        .map(PathBuf::from)
+        .into_iter()
+        .chain([
+            app.join("dist").join(format!("LAN-Command-Chat-{version}.apk")),
+            app.join("android/target/release/apk/LAN-Command-Chat.apk"),
+        ])
+        .collect();
+    let apk = apk_candidates.iter().find(|p| p.is_file());
+    let packed_apk = match apk {
+        Some(p) => {
+            println!("cargo:rerun-if-changed={}", p.display());
+            let data = std::fs::read(p).expect("reading the Android app");
+            miniz_oxide::deflate::compress_to_vec(&data, 9)
+        }
+        None => {
+            println!("cargo:warning=no Android app found to put in the setup (set LANCC_SETUP_APK)");
+            Vec::new()
+        }
+    };
+    std::fs::write(out.join("apk.deflate"), packed_apk).unwrap();
+
     let guide = app.join("USER-GUIDE.md");
     println!("cargo:rerun-if-changed={}", guide.display());
     std::fs::write(out.join("USER-GUIDE.md"), std::fs::read(&guide).unwrap_or_default()).unwrap();

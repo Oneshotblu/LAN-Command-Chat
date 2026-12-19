@@ -16,8 +16,10 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, M
 
 const APP_NAME: &str = "LAN Command Chat";
 const EXE_NAME: &str = "LAN Command Chat.exe";
+const APK_NAME: &str = "LAN-Command-Chat.apk";
 const VERSION: &str = env!("LANCC_VERSION");
 static PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.deflate"));
+static APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apk.deflate"));
 static GUIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/USER-GUIDE.md"));
 const ACCENT: Color32 = Color32::from_rgb(0x3d, 0x8b, 0xfd);
 
@@ -87,6 +89,17 @@ fn install(choices: Choices) -> Result<PathBuf, Failure> {
         return Err(if is_running(&exe) { Failure::InUse } else { Failure::Other(format!("Couldn't put the program in place: {e}")) });
     }
     let _ = std::fs::write(dir.join("USER-GUIDE.md"), GUIDE);
+    // The Android app beside the program, when the setup carries it (removed with the folder on uninstall).
+    if !APK.is_empty() {
+        let apk = miniz_oxide::inflate::decompress_to_vec(APK)
+            .map_err(|_| Failure::Other("The setup file is damaged. Download or copy it again.".into()))?;
+        let tmp = dir.join(format!("{APK_NAME}.new"));
+        std::fs::write(&tmp, &apk).map_err(|e| Failure::Other(format!("Couldn't write the Android app: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, dir.join(APK_NAME)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Failure::Other(format!("Couldn't put the Android app in place: {e}")));
+        }
+    }
     // The program sets itself up: Start menu and desktop shortcuts, the Apps entry, startup.
     let mut cmd = Command::new(&exe);
     cmd.args(["--install", "--quiet"]);
